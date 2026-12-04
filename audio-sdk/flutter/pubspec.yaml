@@ -13,7 +13,7 @@ dependencies:
   flutter_webrtc:
     git:
       url: https://github.com/SamueleOrazioDurante/flutter-webrtc.git
-      ref: be27134694831257075c107fe0284c29463de4bd
+      ref: main
   web: ^1.1.1
 
 dev_dependencies:
