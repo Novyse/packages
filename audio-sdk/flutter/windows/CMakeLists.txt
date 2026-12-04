@@ -26,6 +26,12 @@ set(PLUGIN_NAME "${PROJECT_NAME}_plugin")
 add_library(${PLUGIN_NAME} SHARED
   "novyse_audio_plugin.cc"
   "${CMAKE_CURRENT_SOURCE_DIR}/../src/capture_processor.cc"
+  "${CMAKE_CURRENT_SOURCE_DIR}/../src/screen_audio/screen_audio_capture.cc"
+  "${CMAKE_CURRENT_SOURCE_DIR}/../src/screen_audio/screen_audio_bridge.cc"
+  "${CMAKE_CURRENT_SOURCE_DIR}/../src/screen_audio/screen_audio_api.cc"
+  "${CMAKE_CURRENT_SOURCE_DIR}/../src/screen_audio/windows/application_loopback_capturer.cc"
+  "${CMAKE_CURRENT_SOURCE_DIR}/../src/screen_audio/windows/screen_audio_apps.cc"
+  "${CMAKE_CURRENT_SOURCE_DIR}/../src/screen_audio/windows/screen_audio_backend.cc"
 )
 
 apply_standard_settings(${PLUGIN_NAME})
@@ -39,6 +45,12 @@ target_include_directories(${PLUGIN_NAME} PRIVATE
   "${CMAKE_CURRENT_SOURCE_DIR}/include"
   "${CMAKE_CURRENT_SOURCE_DIR}/../src"
 )
+
+# WASAPI process loopback (Windows 10 2004+) and the COM session enumeration.
+target_include_directories(${PLUGIN_NAME} PRIVATE
+  "${CMAKE_CURRENT_SOURCE_DIR}/../src/screen_audio"
+  "${CMAKE_CURRENT_SOURCE_DIR}/../src/screen_audio/windows")
+target_link_libraries(${PLUGIN_NAME} PRIVATE ole32 oleaut32 uuid avrt mmdevapi)
 
 target_link_libraries(${PLUGIN_NAME} PRIVATE flutter flutter_wrapper_plugin)
 

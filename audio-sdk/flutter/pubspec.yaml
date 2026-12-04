@@ -1,7 +1,7 @@
 name: novyse_audio
-description: "Client-side noise reduction for the captured microphone."
+description: "Client-side noise reduction for the captured microphone and desktop screen-share audio capture."
 publish_to: "none"
-version: 0.1.0
+version: 0.2.0
 
 environment:
   sdk: ^3.13.2
@@ -14,6 +14,7 @@ dependencies:
     git:
       url: https://github.com/SamueleOrazioDurante/flutter-webrtc.git
       ref: main
+  ffi: ^2.1.0
   web: ^1.1.1
 
 dev_dependencies:

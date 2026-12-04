@@ -1,3 +1,5 @@
+export 'screen_audio.dart';
+
 import 'src/novyse_audio_stub.dart'
     if (dart.library.io) 'src/novyse_audio_native.dart'
     if (dart.library.js_interop) 'src/novyse_audio_web.dart' as impl;

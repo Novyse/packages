@@ -30,6 +30,12 @@ set(PLUGIN_NAME "${PROJECT_NAME}_plugin")
 add_library(${PLUGIN_NAME} SHARED
   "novyse_audio_plugin.cc"
   "${CMAKE_CURRENT_SOURCE_DIR}/../src/capture_processor.cc"
+  "${CMAKE_CURRENT_SOURCE_DIR}/../src/screen_audio/screen_audio_capture.cc"
+  "${CMAKE_CURRENT_SOURCE_DIR}/../src/screen_audio/screen_audio_bridge.cc"
+  "${CMAKE_CURRENT_SOURCE_DIR}/../src/screen_audio/screen_audio_api.cc"
+  "${CMAKE_CURRENT_SOURCE_DIR}/../src/screen_audio/linux/screen_audio_pipewire.cc"
+  "${CMAKE_CURRENT_SOURCE_DIR}/../src/screen_audio/linux/screen_audio_pulse.cc"
+  "${CMAKE_CURRENT_SOURCE_DIR}/../src/screen_audio/linux/screen_audio_backend.cc"
 )
 
 apply_standard_settings(${PLUGIN_NAME})
@@ -46,6 +52,28 @@ target_include_directories(${PLUGIN_NAME} PRIVATE
   "${CMAKE_CURRENT_SOURCE_DIR}/include"
   "${CMAKE_CURRENT_SOURCE_DIR}/../src"
 )
+
+# Screen audio: PipeWire for the per-application paths, PulseAudio as the
+# monitor fallback, xcb only for the X11 window -> pid lookup.
+find_package(PkgConfig REQUIRED)
+pkg_check_modules(PIPEWIRE IMPORTED_TARGET libpipewire-0.3)
+pkg_check_modules(PULSE IMPORTED_TARGET libpulse libpulse-simple)
+pkg_check_modules(XCB IMPORTED_TARGET xcb)
+if(PIPEWIRE_FOUND)
+  target_compile_definitions(${PLUGIN_NAME} PRIVATE HAVE_LIBPIPEWIRE)
+  target_link_libraries(${PLUGIN_NAME} PRIVATE PkgConfig::PIPEWIRE)
+endif()
+if(PULSE_FOUND)
+  target_compile_definitions(${PLUGIN_NAME} PRIVATE HAVE_LIBPULSE)
+  target_link_libraries(${PLUGIN_NAME} PRIVATE PkgConfig::PULSE)
+endif()
+if(XCB_FOUND)
+  target_compile_definitions(${PLUGIN_NAME} PRIVATE HAVE_XCB)
+  target_link_libraries(${PLUGIN_NAME} PRIVATE PkgConfig::XCB)
+endif()
+target_include_directories(${PLUGIN_NAME} PRIVATE
+  "${CMAKE_CURRENT_SOURCE_DIR}/../src/screen_audio"
+  "${CMAKE_CURRENT_SOURCE_DIR}/../src/screen_audio/linux")
 
 target_link_libraries(${PLUGIN_NAME} PRIVATE flutter)
 target_link_libraries(${PLUGIN_NAME} PRIVATE PkgConfig::GTK)
