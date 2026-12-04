@@ -1,0 +1,25 @@
+[package]
+name = "novyse_audio"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "Client-side noise reduction for the Novyse comms pipeline"
+
+[lib]
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[features]
+default = []
+deep = ["dep:deep-filter-rt", "dep:ndarray"]
+
+[dependencies]
+nnnoiseless = "0.5.2"
+deep-filter-rt = { version = "0.2.0", optional = true }
+ndarray = { version = "0.17", optional = true }
+
+[target.'cfg(target_os = "android")'.dependencies]
+jni = "0.21"
+
+[profile.release]
+lto = true
+codegen-units = 1

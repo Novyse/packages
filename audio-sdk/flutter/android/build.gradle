@@ -1,0 +1,78 @@
+group = "com.novyse.audio"
+version = "0.1.0"
+
+buildscript {
+    repositories {
+        google()
+        mavenCentral()
+    }
+    dependencies {
+        classpath("com.android.tools.build:gradle:8.9.1")
+    }
+}
+
+rootProject.allprojects {
+    repositories {
+        google()
+        mavenCentral()
+    }
+}
+
+apply plugin: "com.android.library"
+
+android {
+    namespace = "com.novyse.audio"
+    compileSdk = 36
+
+    compileOptions {
+        sourceCompatibility = JavaVersion.VERSION_17
+        targetCompatibility = JavaVersion.VERSION_17
+    }
+
+    defaultConfig {
+        minSdk = 24
+    }
+}
+
+dependencies {
+    implementation "androidx.annotation:annotation:1.9.1"
+    implementation project(path: ":flutter_webrtc")
+}
+
+def abiTargets = [
+        "arm64-v8a"  : "aarch64-linux-android",
+        "armeabi-v7a": "armv7-linux-androideabi",
+        "x86_64"     : "x86_64-linux-android",
+]
+def crateDir = new File(
+        project.projectDir.canonicalFile.parentFile.parentFile, "rust")
+def apiLevel = 24
+def hostTag = System.getProperty("os.name").toLowerCase(Locale.ROOT).contains("mac")
+        ? "darwin-x86_64"
+        : "linux-x86_64"
+
+tasks.register("cargoBuild") {
+    description = "Builds the novyse_audio crate for every Android ABI."
+    doLast {
+        def ndk = android.ndkDirectory
+        def toolchain = file("${ndk}/toolchains/llvm/prebuilt/${hostTag}/bin")
+        abiTargets.each { abi, target ->
+            def clang = file("${toolchain}/${target}${apiLevel}-clang")
+            def cargoTarget = target.replace("-", "_").toUpperCase(Locale.ROOT)
+            exec {
+                workingDir project.projectDir
+                environment "CARGO_TARGET_${cargoTarget}_LINKER", clang.absolutePath
+                commandLine "cargo", "build", "--release", "--target", target,
+                        "--manifest-path", "${crateDir}/Cargo.toml"
+            }
+            copy {
+                from "${crateDir}/target/${target}/release/libnovyse_audio.so"
+                into "${project.projectDir}/src/main/jniLibs/${abi}"
+            }
+        }
+    }
+}
+
+android.libraryVariants.all { variant ->
+    variant.javaCompileProvider.get().dependsOn("cargoBuild")
+}

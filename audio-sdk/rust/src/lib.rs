@@ -1,0 +1,979 @@
+//! Client-side noise reduction for the Novyse comms pipeline.
+//!
+//! Two nodes, never chained:
+//!   `light`  — RNNoise (`nnnoiseless`): 48 kHz, 480 samples per frame (10 ms),
+//!              no look-ahead, weights embedded in the binary.
+//!   `strong` — the same RNNoise stage plus a downward expander that pushes
+//!              whatever it left under the gate a further ~12 dB down: better
+//!              on fans and keyboards, slightly more artefacts on quiet
+//!              voices. DeepFilterNet would be a third node; it is not built
+//!              yet and `nf_caps` reports it unavailable.
+//!
+//! Contract with WebRTC: interleaved `f32`, 10 ms per call, 48 kHz, 1 or 2
+//! channels, processed in place. No allocation, no lock and no I/O on the audio
+//! thread: the scratch buffers are allocated in `nf_create`.
+//!
+//! Panics must never cross the C boundary, so the code avoids indexing that can
+//! go out of bounds and never unwraps.
+
+use std::ffi::c_char;
+use std::slice;
+use std::sync::atomic::{AtomicPtr, AtomicU32, Ordering};
+use std::sync::Mutex;
+
+#[cfg(target_os = "android")]
+mod android;
+
+/// Node modes shared with the plugin (see `docs/AUDIO.md`).
+pub const NF_MODE_OFF: u32 = 0;
+pub const NF_MODE_LIGHT: u32 = 1;
+pub const NF_MODE_STRONG: u32 = 2;
+/// DeepFilterNet3 (tract, model embedded).
+pub const NF_MODE_HEAVY: u32 = 3;
+
+/// The only sample rate the nodes support. WebRTC's audio processing module
+/// runs at 48 kHz, so this is also what the callback delivers in practice.
+pub const NF_RATE: u32 = 48_000;
+
+/// Monotonic clock for the real-time factor.
+///
+/// `Instant::now()` panics on the bare wasm target, where the module cannot
+/// read a clock at all: there the diagnostic reports zero and the capture
+/// keeps working.
+struct Clock {
+    #[cfg(not(target_arch = "wasm32"))]
+    start: std::time::Instant,
+}
+
+impl Clock {
+    fn start() -> Self {
+        Self {
+            #[cfg(not(target_arch = "wasm32"))]
+            start: std::time::Instant::now(),
+        }
+    }
+
+    fn seconds(&self) -> f32 {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.start.elapsed().as_secs_f32()
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            0.0
+        }
+    }
+}
+
+/// 10 ms at 48 kHz. Equal to `nnnoiseless::DenoiseState::FRAME_SIZE`.
+const FRAME: usize = 480;
+
+/// Target loudness after the gain stage, -18 dBFS.
+const GAIN_TARGET: f32 = 0.126;
+/// Keep the gain usable for quiet headsets without lifting the noise floor.
+const GAIN_MIN: f32 = 0.15;
+const GAIN_MAX: f32 = 4.0;
+/// -1 dBFS, so the Opus encoder never clips.
+const LIMIT: f32 = 0.891;
+
+// Process-wide state shared with the app, which selects the node from another
+// thread (its settings callback) while the audio thread processes:
+//
+// * the mode is an atomic the audio thread reads on every frame, so a switch
+//   never locks or blocks the capture;
+// * DeepFilterNet instances are created on the caller's thread and published
+//   here, so the audio thread never loads the model;
+// * every instance stays alive for the process lifetime, since a raw pointer
+//   into one can still be read by the audio thread.
+
+/// Mode selected by the app, read by the audio thread on every frame.
+static MODE: AtomicU32 = AtomicU32::new(NF_MODE_OFF);
+
+/// Context the app attached with `nf_global_attach`.
+static ACTIVE: AtomicPtr<NfCtx> = AtomicPtr::new(std::ptr::null_mut());
+
+/// DeepFilterNet instances loaded for the attached context.
+static DF_NODES: Mutex<Vec<Box<DfNode>>> = Mutex::new(Vec::new());
+
+/// Node the attached context uses, null unless the mode is `heavy`.
+static DF_ACTIVE: AtomicPtr<DfNode> = AtomicPtr::new(std::ptr::null_mut());
+
+#[repr(C)]
+pub struct NfConfig {
+    pub mode: u32,
+    pub in_rate: u32,
+    pub in_channels: u32,
+    pub target_rate: u32,
+    pub model_dir: *const c_char,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct NfCaps {
+    /// Processing time of the last 10 ms frame divided by 10 ms.
+    pub rtf: f32,
+    /// Frames that were not a whole 10 ms block since the last read.
+    pub xrun: u32,
+    /// Mode actually applied, after degradation.
+    pub mode_effective: u32,
+    /// Bit 0: `light` available. Bit 1: `strong` available. Bit 2: `heavy`
+    /// (DeepFilterNet) available, currently never.
+    pub available: u32,
+}
+
+/// RMS gain that replaces WebRTC's automatic gain control.
+struct Gain {
+    smoothed: f32,
+}
+
+impl Gain {
+    fn new() -> Self {
+        Self { smoothed: 1.0 }
+    }
+
+    fn process(&mut self, buffer: &mut [f32]) {
+        if buffer.is_empty() {
+            return;
+        }
+        let mut sum = 0.0f32;
+        for sample in buffer.iter() {
+            sum += *sample * *sample;
+        }
+        let rms = (sum / buffer.len() as f32).sqrt();
+        if rms <= 1e-6 {
+            // Silence: hold the gain instead of ramping it up on noise.
+            return;
+        }
+        let wanted = (GAIN_TARGET / rms).clamp(GAIN_MIN, GAIN_MAX);
+        // Attack fast (10 ms), release slow (500 ms): no pumping.
+        let coefficient = if wanted < self.smoothed { 0.35 } else { 0.012 };
+        self.smoothed += (wanted - self.smoothed) * coefficient;
+        for sample in buffer.iter_mut() {
+            *sample = (*sample * self.smoothed).clamp(-LIMIT, LIMIT);
+        }
+    }
+}
+
+/// Extra attenuation on top of RNNoise for the `strong` node.
+///
+/// RNNoise leaves a quiet residual under speech; the expander pushes frames
+/// whose level stays under the gate a further ~12 dB down, with slow release so
+/// word tails are not chopped. Inactive (`threshold == 0`) for `light`.
+struct Gate {
+    gain: f32,
+    /// Linear RMS below which a frame counts as noise.
+    threshold: f32,
+}
+
+impl Gate {
+    fn new(strong: bool) -> Self {
+        Self {
+            gain: 1.0,
+            // -40 dBFS, comfortably under a quiet voice at the gain stage.
+            threshold: if strong { 0.01 } else { 0.0 },
+        }
+    }
+
+    fn process(&mut self, buffer: &mut [f32]) {
+        if self.threshold <= 0.0 || buffer.is_empty() {
+            return;
+        }
+        let mut sum = 0.0f32;
+        for sample in buffer.iter() {
+            sum += *sample * *sample;
+        }
+        let rms = (sum / buffer.len() as f32).sqrt();
+        let target = if rms < self.threshold { 0.25 } else { 1.0 };
+        // Close fast, open moderately: closes on noise in 20 ms, opens on
+        // speech without a click.
+        let coefficient = if target < self.gain { 0.35 } else { 0.12 };
+        self.gain += (target - self.gain) * coefficient;
+        for sample in buffer.iter_mut() {
+            *sample *= self.gain;
+        }
+    }
+}
+
+/// One node per channel: RNNoise is mono, stereo is two independent states.
+struct Node {
+    channels: usize,
+    denoisers: Vec<Box<nnnoiseless::DenoiseState<'static>>>,
+    gain: Gain,
+    gate: Gate,
+    /// Interleaved, normalised range, at most one 10 ms block.
+    dry: Vec<f32>,
+    /// Mono scratch in the 16-bit range that `process_frame` expects, in and
+    /// out. Separate buffers: the output of one channel never feeds the next.
+    work_in: Vec<f32>,
+    work_out: Vec<f32>,
+}
+
+impl Node {
+    fn new(channels: usize, mode: u32) -> Self {
+        let mut denoisers = Vec::with_capacity(channels);
+        for _ in 0..channels {
+            denoisers.push(nnnoiseless::DenoiseState::new());
+        }
+        Self {
+            channels,
+            denoisers,
+            gain: Gain::new(),
+            gate: Gate::new(mode == NF_MODE_STRONG),
+            dry: vec![0.0; FRAME * channels],
+            work_in: vec![0.0; FRAME],
+            work_out: vec![0.0; FRAME],
+        }
+    }
+}
+
+/// DeepFilterNet3 running on one 10 ms hop of mono 48 kHz audio.
+///
+/// The model looks 30 ms ahead (`DfTract::delay`), so the enhanced output is
+/// late by that much: the caller cannot compensate, and a 30 ms offset in the
+/// own microphone is what every DFN-based client has.
+#[cfg(feature = "deep")]
+struct DfNode {
+    model: deep_filter_rt::tract::DfTract,
+    noisy: ndarray::Array2<f32>,
+    enhanced: ndarray::Array2<f32>,
+}
+
+#[cfg(feature = "deep")]
+impl DfNode {
+    fn new() -> Option<Self> {
+        // Loading the embedded model allocates the whole graph: a panic here
+        // must degrade to the lighter node, never take the call down.
+        let model = std::panic::catch_unwind(deep_filter_rt::tract::DfTract::default).ok()?;
+        Some(Self {
+            model,
+            noisy: ndarray::Array2::zeros((1, FRAME)),
+            enhanced: ndarray::Array2::zeros((1, FRAME)),
+        })
+    }
+
+    /// Enhances exactly one hop in place. Returns false when the model could
+    /// not run, so the caller can keep the dry signal.
+    fn process(&mut self, block: &mut [f32]) -> bool {
+        if block.len() != FRAME {
+            return false;
+        }
+        {
+            let mut input = self.noisy.row_mut(0);
+            for (dst, src) in input.iter_mut().zip(block.iter()) {
+                *dst = *src;
+            }
+        }
+        if self
+            .model
+            .process(self.noisy.view(), self.enhanced.view_mut())
+            .is_err()
+        {
+            return false;
+        }
+        let output = self.enhanced.row(0);
+        for (dst, src) in block.iter_mut().zip(output.iter()) {
+            *dst = *src;
+        }
+        true
+    }
+}
+
+/// Build without DeepFilterNet (the web module): the node cannot start, so
+/// `heavy` degrades to `light` exactly as it does when the model fails.
+#[cfg(not(feature = "deep"))]
+struct DfNode;
+
+#[cfg(not(feature = "deep"))]
+impl DfNode {
+    fn new() -> Option<Self> {
+        None
+    }
+
+    fn process(&mut self, _block: &mut [f32]) -> bool {
+        false
+    }
+}
+
+pub struct NfCtx {
+    mode: u32,
+    /// Set by `nf_global_attach`: the mode then comes from `MODE`, since the
+    /// app selects it from another thread.
+    shared: bool,
+    channels: usize,
+    node: Option<Node>,
+    df: Option<DfNode>,
+    /// Loudness stage shared by every node, so switching mode does not change
+    /// how loud the microphone sounds.
+    loudness: Gain,
+    /// Mode the context ends up running, after degradation.
+    effective: u32,
+    rtf: f32,
+    xrun: u32,
+}
+
+impl NfCtx {
+    fn new(mode: u32, channels: usize) -> Self {
+        Self {
+            mode,
+            shared: false,
+            channels,
+            node: None,
+            df: None,
+            loudness: Gain::new(),
+            effective: mode,
+            rtf: 0.0,
+            xrun: 0,
+        }
+    }
+
+    /// DeepFilterNet first, falling back to `light` when it cannot start.
+    fn load_heavy(&mut self) {
+        match DfNode::new() {
+            Some(df) => {
+                self.df = Some(df);
+                self.mode = NF_MODE_HEAVY;
+                self.effective = NF_MODE_HEAVY;
+            }
+            None => {
+                self.mode = NF_MODE_LIGHT;
+                self.effective = NF_MODE_LIGHT;
+                self.node = None;
+            }
+        }
+    }
+
+    fn ensure_node(&mut self) {
+        if self.node.is_some() || self.mode == NF_MODE_OFF {
+            return;
+        }
+        self.node = Some(Node::new(self.channels, self.mode));
+    }
+
+    /// Processes whole 10 ms blocks in place. A partial trailing block is
+    /// zero-padded, counted in `xrun` and written back only for its valid part.
+    fn process(&mut self, buffer: &mut [f32], channels: usize) {
+        let channels = channels.clamp(1, 2);
+        if channels != self.channels {
+            // The caller changed the channel count without a reset.
+            self.channels = channels;
+            self.node = None;
+        }
+        if self.shared {
+            // The app selects the node from another thread: pick the mode up
+            // here, on the audio thread, where no lock is needed.
+            let wanted = MODE.load(Ordering::Acquire);
+            if wanted != self.mode {
+                self.mode = wanted;
+                self.node = None;
+                self.effective = wanted;
+            }
+        }
+        if self.mode == NF_MODE_OFF {
+            return;
+        }
+        if self.mode == NF_MODE_HEAVY {
+            self.process_heavy(buffer);
+            return;
+        }
+        let started = Clock::start();
+        self.ensure_node();
+        let frame_samples = FRAME * channels;
+        let mut offset = 0usize;
+        while offset < buffer.len() {
+            let available = buffer.len() - offset;
+            let take = available.min(frame_samples);
+            if take != frame_samples {
+                self.xrun = self.xrun.saturating_add(1);
+            }
+            let Some(node) = self.node.as_mut() else {
+                return;
+            };
+
+            // Deinterleave, zero padding the tail of a partial block.
+            node.dry.fill(0.0);
+            for channel in 0..node.channels {
+                let scratch = &mut node.dry[channel * FRAME..(channel + 1) * FRAME];
+                let mut index = 0usize;
+                while index * node.channels + channel < take {
+                    scratch[index] = buffer[offset + index * node.channels + channel];
+                    index += 1;
+                }
+            }
+
+            // Denoise each channel in its own state, then keep the result in
+            // `dry` at the normalised range. The channel, `work_in`,
+            // `work_out` and the denoiser are separate fields, so the borrows
+            // stay disjoint.
+            for channel in 0..node.channels {
+                let start = channel * FRAME;
+                let end = start + FRAME;
+                for (index, sample) in node.dry[start..end].iter().enumerate() {
+                    node.work_in[index] = *sample * 32768.0;
+                }
+                node.denoisers[channel].process_frame(&mut node.work_out, &node.work_in);
+                for (index, sample) in node.dry[start..end].iter_mut().enumerate() {
+                    *sample = clamp16(node.work_out[index]) / 32768.0;
+                }
+            }
+
+            node.gate.process(&mut node.dry[..frame_samples]);
+            node.gain.process(&mut node.dry[..frame_samples]);
+
+            // Interleave back, only the samples that came in.
+            for channel in 0..node.channels {
+                let scratch = &node.dry[channel * FRAME..(channel + 1) * FRAME];
+                let mut index = 0usize;
+                while index * node.channels + channel < take {
+                    buffer[offset + index * node.channels + channel] = scratch[index];
+                    index += 1;
+                }
+            }
+
+            offset += take;
+        }
+        self.rtf = started.seconds() / 0.010;
+    }
+}
+
+impl NfCtx {
+    /// DeepFilterNet path: whole 10 ms hops, then the shared loudness stage.
+    /// A hop the model could not enhance keeps its dry samples.
+    fn process_heavy(&mut self, buffer: &mut [f32]) {
+        if self.shared {
+            // The app loaded the model on its own thread and published it, so
+            // the audio thread only reads a pointer here.
+            let pointer = DF_ACTIVE.load(Ordering::Acquire);
+            if pointer.is_null() {
+                return;
+            }
+            let started = Clock::start();
+            let mut block = [0.0f32; FRAME];
+            let mut offset = 0usize;
+            while offset < buffer.len() {
+                let take = (buffer.len() - offset).min(FRAME);
+                if take != FRAME {
+                    self.xrun = self.xrun.saturating_add(1);
+                }
+                block[..take].copy_from_slice(&buffer[offset..offset + take]);
+                block[take..].fill(0.0);
+                // Safety: the node stays alive for the process lifetime and
+                // only the audio thread mutates it.
+                let enhanced = unsafe { (*pointer).process(&mut block) };
+                if enhanced {
+                    self.loudness.process(&mut block[..take]);
+                    buffer[offset..offset + take].copy_from_slice(&block[..take]);
+                }
+                offset += take;
+            }
+            self.rtf = started.seconds() / 0.010;
+            return;
+        }
+        if self.df.is_none() {
+            self.load_heavy();
+        }
+        let started = Clock::start();
+        let mut block = [0.0f32; FRAME];
+        let mut offset = 0usize;
+        while offset < buffer.len() {
+            let take = (buffer.len() - offset).min(FRAME);
+            if take != FRAME {
+                self.xrun = self.xrun.saturating_add(1);
+            }
+            block[..take].copy_from_slice(&buffer[offset..offset + take]);
+            block[take..].fill(0.0);
+            let enhanced = match self.df.as_mut() {
+                Some(df) => df.process(&mut block),
+                None => false,
+            };
+            if enhanced {
+                self.loudness.process(&mut block[..take]);
+                buffer[offset..offset + take].copy_from_slice(&block[..take]);
+            }
+            offset += take;
+        }
+        self.rtf = started.seconds() / 0.010;
+    }
+}
+
+/// Allocates `len` bytes inside the module's memory, aligned for `f32`.
+///
+/// Only the web module needs it: there the caller (an `AudioWorklet`) has no
+/// allocator of its own and must place the sample buffer where the crate
+/// expects it. Always pair with `nf_free` and the same `len`.
+#[unsafe(no_mangle)]
+pub extern "C" fn nf_alloc(len: u32) -> *mut u8 {
+    if len == 0 {
+        return std::ptr::null_mut();
+    }
+    match std::alloc::Layout::from_size_align(len as usize, 4) {
+        Ok(layout) => unsafe { std::alloc::alloc(layout) },
+        Err(_) => std::ptr::null_mut(),
+    }
+}
+
+/// Frees a block from `nf_alloc`.
+///
+/// # Safety
+/// `ptr` must come from `nf_alloc` with the same `len`, and not be used
+/// afterwards.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nf_free(ptr: *mut u8, len: u32) {
+    if ptr.is_null() || len == 0 {
+        return;
+    }
+    if let Ok(layout) = std::alloc::Layout::from_size_align(len as usize, 4) {
+        unsafe { std::alloc::dealloc(ptr, layout) }
+    }
+}
+
+/// Clamps a 16-bit range sample before it is written to the normalised buffer.
+fn clamp16(value: f32) -> f32 {
+    if value.is_finite() {
+        value.clamp(-32768.0, 32767.0)
+    } else {
+        0.0
+    }
+}
+
+/// Creates a context. Returns null for unsupported configurations, which the
+/// caller treats as "no filter": the call must keep working.
+///
+/// # Safety
+/// `config` must be null or point to a readable `NfConfig`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nf_create(config: *const NfConfig) -> *mut NfCtx {
+    if config.is_null() {
+        return std::ptr::null_mut();
+    }
+    let config = unsafe { &*config };
+    if config.in_rate != NF_RATE || config.target_rate != NF_RATE {
+        return std::ptr::null_mut();
+    }
+    if config.in_channels == 0 || config.in_channels > 2 {
+        return std::ptr::null_mut();
+    }
+    let mode = match config.mode {
+        NF_MODE_OFF => NF_MODE_OFF,
+        NF_MODE_STRONG => NF_MODE_STRONG,
+        NF_MODE_HEAVY => NF_MODE_HEAVY,
+        _ => NF_MODE_LIGHT,
+    };
+    let mut context = Box::new(NfCtx::new(mode, config.in_channels as usize));
+    if mode == NF_MODE_HEAVY {
+        // Loads the embedded model; degrades to `light` when it fails.
+        context.load_heavy();
+    }
+    Box::into_raw(context)
+}
+
+/// Processes interleaved float frames in place.
+///
+/// # Safety
+/// `ctx` must come from `nf_create` and `buffer` must hold `n_frames *
+/// n_channels` readable and writable floats.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nf_process_inplace(
+    ctx: *mut NfCtx,
+    buffer: *mut f32,
+    n_frames: u32,
+    n_channels: u32,
+) -> i32 {
+    if ctx.is_null() || buffer.is_null() || n_channels == 0 || n_channels > 2 {
+        return -1;
+    }
+    let context = unsafe { &mut *ctx };
+    let samples = match (n_frames as usize).checked_mul(n_channels as usize) {
+        Some(samples) => samples,
+        None => return -1,
+    };
+    if samples == 0 {
+        return 0;
+    }
+    let slice = unsafe { slice::from_raw_parts_mut(buffer, samples) };
+    context.process(slice, n_channels as usize);
+    0
+}
+
+/// Switches node. `heavy` degrades to `light` until DeepFilterNet is built,
+/// `strong` keeps RNNoise and adds the expander.
+///
+/// # Safety
+/// `ctx` must come from `nf_create`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nf_set_mode(ctx: *mut NfCtx, mode: u32) -> i32 {
+    if ctx.is_null() {
+        return -1;
+    }
+    let context = unsafe { &mut *ctx };
+    let wanted = match mode {
+        NF_MODE_OFF => NF_MODE_OFF,
+        NF_MODE_STRONG => NF_MODE_STRONG,
+        NF_MODE_HEAVY => NF_MODE_HEAVY,
+        _ => NF_MODE_LIGHT,
+    };
+    if context.mode != wanted {
+        context.mode = wanted;
+        context.node = None;
+        context.df = None;
+        context.effective = wanted;
+        if wanted == NF_MODE_HEAVY {
+            context.load_heavy();
+        }
+    }
+    0
+}
+
+/// Processes a buffer in WebRTC's audio processing module format, full scale
+/// S16 inside a float (+-32768), in place.
+///
+/// Every platform's glue (C++, Java and Objective-C) hands the frame over in
+/// this format, so the conversion lives here instead of being repeated four
+/// times: the glue stays a pass-through.
+///
+/// # Safety
+/// `ctx` must come from `nf_create` and `buffer` must hold `n_frames *
+/// n_channels` readable and writable floats.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nf_process_s16_inplace(
+    ctx: *mut NfCtx,
+    buffer: *mut f32,
+    n_frames: u32,
+    n_channels: u32,
+) -> i32 {
+    if ctx.is_null() || buffer.is_null() || n_channels == 0 || n_channels > 2 {
+        return -1;
+    }
+    let samples = match (n_frames as usize).checked_mul(n_channels as usize) {
+        Some(samples) => samples,
+        None => return -1,
+    };
+    if samples == 0 {
+        return 0;
+    }
+    let slice = unsafe { slice::from_raw_parts_mut(buffer, samples) };
+    for sample in slice.iter_mut() {
+        *sample *= 1.0 / 32768.0;
+    }
+    let context = unsafe { &mut *ctx };
+    context.process(slice, n_channels as usize);
+    for sample in slice.iter_mut() {
+        let value = *sample * 32768.0;
+        *sample = if value.is_finite() {
+            value.clamp(-32768.0, 32767.0)
+        } else {
+            0.0
+        };
+    }
+    0
+}
+
+/// Drops the internal state, e.g. after a device or rate change.
+///
+/// # Safety
+/// `ctx` must come from `nf_create`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nf_reset(ctx: *mut NfCtx) {
+    if ctx.is_null() {
+        return;
+    }
+    let context = unsafe { &mut *ctx };
+    context.node = None;
+    context.xrun = 0;
+    context.rtf = 0.0;
+}
+
+/// Reports capabilities and recent timings. `xrun` is reset by the read.
+///
+/// # Safety
+/// `ctx` must come from `nf_create`, `out` must be writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nf_caps(ctx: *mut NfCtx, out: *mut NfCaps) {
+    if ctx.is_null() || out.is_null() {
+        return;
+    }
+    let context = unsafe { &mut *ctx };
+    unsafe {
+        *out = NfCaps {
+            rtf: context.rtf,
+            xrun: context.xrun,
+            mode_effective: context.effective,
+            available: 0b11 | if context.df.is_some() { 0b100 } else { 0 },
+        }
+    };
+    context.xrun = 0;
+}
+
+/// Frees a context created by `nf_create`.
+///
+/// # Safety
+/// `ctx` must come from `nf_create` and must not be used afterwards.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nf_destroy(ctx: *mut NfCtx) {
+    if ctx.is_null() {
+        return;
+    }
+    if ctx == ACTIVE.load(Ordering::Acquire) {
+        ACTIVE.store(std::ptr::null_mut(), Ordering::Release);
+    }
+    drop(unsafe { Box::from_raw(ctx) });
+}
+
+/// Loads the DeepFilterNet model for the attached context. Called from the
+/// thread that selects the mode, never from the audio thread, so loading the
+/// model never stalls a capture frame.
+fn prepare_heavy() {
+    if !DF_ACTIVE.load(Ordering::Acquire).is_null() {
+        return;
+    }
+    let Ok(mut nodes) = DF_NODES.lock() else {
+        return;
+    };
+    if nodes.is_empty() {
+        match DfNode::new() {
+            Some(node) => nodes.push(Box::new(node)),
+            None => {
+                // No model: keep the lighter node instead of silence.
+                MODE.store(NF_MODE_LIGHT, Ordering::Release);
+                return;
+            }
+        }
+    }
+    let pointer: *mut DfNode = nodes[0].as_mut();
+    DF_ACTIVE.store(pointer, Ordering::Release);
+}
+
+/// Marks `ctx` as the capture context the app drives from another thread: the
+/// mode selected with `nf_set_mode_global` then applies to it.
+///
+/// # Safety
+/// `ctx` must come from `nf_create` and stay alive until `nf_destroy`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nf_global_attach(ctx: *mut NfCtx) -> i32 {
+    if ctx.is_null() {
+        return -1;
+    }
+    let context = unsafe { &mut *ctx };
+    context.shared = true;
+    context.mode = MODE.load(Ordering::Acquire);
+    context.effective = context.mode;
+    context.node = None;
+    if context.mode == NF_MODE_HEAVY {
+        prepare_heavy();
+    }
+    ACTIVE.store(ctx, Ordering::Release);
+    0
+}
+
+/// Selects the node from the caller's thread, e.g. the app's settings
+/// callback: an attached context switches on its next frame. Nothing here
+/// touches the audio thread.
+///
+/// Returns 0 when applied and -2 when no context is attached yet, which is not
+/// an error: the mode is stored and applies when the context attaches.
+#[unsafe(no_mangle)]
+pub extern "C" fn nf_set_mode_global(mode: u32) -> i32 {
+    let wanted = match mode {
+        NF_MODE_OFF => NF_MODE_OFF,
+        NF_MODE_STRONG => NF_MODE_STRONG,
+        NF_MODE_HEAVY => NF_MODE_HEAVY,
+        _ => NF_MODE_LIGHT,
+    };
+    MODE.store(wanted, Ordering::Release);
+    if wanted == NF_MODE_HEAVY {
+        prepare_heavy();
+    } else {
+        DF_ACTIVE.store(std::ptr::null_mut(), Ordering::Release);
+    }
+    if ACTIVE.load(Ordering::Acquire).is_null() {
+        return -2;
+    }
+    0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn context(mode: u32, channels: u32) -> *mut NfCtx {
+        let config = NfConfig {
+            mode,
+            in_rate: NF_RATE,
+            in_channels: channels,
+            target_rate: NF_RATE,
+            model_dir: std::ptr::null(),
+        };
+        let ctx = unsafe { nf_create(&config) };
+        assert!(!ctx.is_null());
+        ctx
+    }
+
+    fn run(ctx: *mut NfCtx, buffer: &mut [f32], channels: u32) {
+        let frames = (buffer.len() / channels as usize) as u32;
+        let code = unsafe { nf_process_inplace(ctx, buffer.as_mut_ptr(), frames, channels) };
+        assert_eq!(code, 0);
+    }
+
+    fn tone(amplitude: f32, frames: usize) -> Vec<f32> {
+        (0..frames)
+            .map(|index| {
+                amplitude * (2.0 * std::f32::consts::PI * 440.0 * index as f32 / 48_000.0).sin()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn rejects_unsupported_rate_and_channels() {
+        let config = NfConfig {
+            mode: NF_MODE_LIGHT,
+            in_rate: 44_100,
+            in_channels: 1,
+            target_rate: NF_RATE,
+            model_dir: std::ptr::null(),
+        };
+        assert!(unsafe { nf_create(&config) }.is_null());
+        let config = NfConfig {
+            mode: NF_MODE_LIGHT,
+            in_rate: NF_RATE,
+            in_channels: 3,
+            target_rate: NF_RATE,
+            model_dir: std::ptr::null(),
+        };
+        assert!(unsafe { nf_create(&config) }.is_null());
+    }
+
+    #[test]
+    fn off_is_passthrough() {
+        let ctx = context(NF_MODE_OFF, 1);
+        let mut buffer = vec![0.25f32; FRAME];
+        let copy = buffer.clone();
+        run(ctx, &mut buffer, 1);
+        assert_eq!(buffer, copy);
+        unsafe { nf_destroy(ctx) };
+    }
+
+    #[test]
+    fn silence_stays_silent_and_finite() {
+        let ctx = context(NF_MODE_LIGHT, 1);
+        for _ in 0..10 {
+            let mut buffer = vec![0.0f32; FRAME];
+            run(ctx, &mut buffer, 1);
+            assert!(buffer.iter().all(|v| v.is_finite() && v.abs() < 1e-6));
+        }
+        unsafe { nf_destroy(ctx) };
+    }
+
+    #[test]
+    fn keeps_length_and_range_on_stereo_noise() {
+        let ctx = context(NF_MODE_LIGHT, 2);
+        let mut buffer: Vec<f32> = (0..FRAME * 2)
+            .map(|index| ((index as f32) * 0.13).sin() * 0.05)
+            .collect();
+        for _ in 0..20 {
+            run(ctx, &mut buffer, 2);
+        }
+        assert_eq!(buffer.len(), FRAME * 2);
+        assert!(buffer.iter().all(|v| v.is_finite()));
+        assert!(buffer.iter().all(|v| v.abs() <= LIMIT + 1e-3));
+        unsafe { nf_destroy(ctx) };
+    }
+
+    #[test]
+    fn quiet_input_is_raised_towards_target() {
+        let ctx = context(NF_MODE_LIGHT, 1);
+        let amplitude = 0.002f32;
+        let mut buffer = tone(amplitude, FRAME);
+        let mut peak_after = 0.0f32;
+        for _ in 0..40 {
+            run(ctx, &mut buffer, 1);
+            peak_after = buffer.iter().fold(peak_after, |acc, v| acc.max(v.abs()));
+        }
+        assert!(
+            peak_after > amplitude * 1.5,
+            "gain did not raise the level: {peak_after}"
+        );
+        unsafe { nf_destroy(ctx) };
+    }
+
+    #[test]
+    fn caps_report_light_and_count_partial_frames() {
+        let ctx = context(NF_MODE_LIGHT, 1);
+        let mut buffer = vec![0.01f32; 100];
+        run(ctx, &mut buffer, 1);
+        let mut caps = NfCaps::default();
+        unsafe { nf_caps(ctx, &mut caps) };
+        assert_eq!(caps.available & 1, 1);
+        assert_eq!(caps.xrun, 1);
+        assert!(caps.rtf.is_finite());
+        assert_eq!(caps.mode_effective, NF_MODE_LIGHT);
+        unsafe { nf_destroy(ctx) };
+    }
+
+    #[cfg(feature = "deep")]
+    #[test]
+    fn heavy_runs_deepfilternet_and_reports_it() {
+        let ctx = context(NF_MODE_HEAVY, 1);
+        let mut caps = NfCaps::default();
+        unsafe { nf_caps(ctx, &mut caps) };
+        assert_eq!(caps.available & 0b11, 0b11, "light and strong are always there");
+        assert_eq!(
+            caps.available & 0b100,
+            0b100,
+            "DeepFilterNet model must load from the binary"
+        );
+        assert_eq!(caps.mode_effective, NF_MODE_HEAVY);
+        let mut buffer = tone(0.05, FRAME);
+        for _ in 0..5 {
+            run(ctx, &mut buffer, 1);
+        }
+        assert!(buffer.iter().all(|value| value.is_finite()));
+        unsafe { nf_destroy(ctx) };
+    }
+
+    /// The shipped build has no DeepFilterNet: `heavy` must degrade to
+    /// `light` instead of silencing the frame.
+    #[cfg(not(feature = "deep"))]
+    #[test]
+    fn heavy_degrades_to_light_without_deep() {
+        let ctx = context(NF_MODE_HEAVY, 1);
+        let mut caps = NfCaps::default();
+        unsafe { nf_caps(ctx, &mut caps) };
+        assert_eq!(caps.available & 0b100, 0, "DeepFilterNet is not built in");
+        assert_eq!(caps.mode_effective, NF_MODE_LIGHT);
+        let mut buffer = tone(0.05, FRAME);
+        for _ in 0..5 {
+            run(ctx, &mut buffer, 1);
+        }
+        assert!(buffer.iter().any(|value| *value != 0.0));
+        assert!(buffer.iter().all(|value| value.is_finite()));
+        unsafe { nf_destroy(ctx) };
+    }
+
+    #[test]
+    fn strong_pushes_low_level_noise_further_down_than_light() {
+        let amplitude = 0.0005f32;
+        let mut light = tone(amplitude, FRAME);
+        let mut strong = tone(amplitude, FRAME);
+        let ctx_light = context(NF_MODE_LIGHT, 1);
+        let ctx_strong = context(NF_MODE_STRONG, 1);
+        let mut caps = NfCaps::default();
+        unsafe { nf_caps(ctx_strong, &mut caps) };
+        assert_eq!(caps.mode_effective, NF_MODE_STRONG);
+        for _ in 0..40 {
+            run(ctx_light, &mut light, 1);
+            run(ctx_strong, &mut strong, 1);
+        }
+        let peak = |buffer: &[f32]| {
+            buffer
+                .iter()
+                .fold(0.0f32, |acc, sample| acc.max(sample.abs()))
+        };
+        assert!(
+            peak(&strong) < peak(&light),
+            "strong={} light={}",
+            peak(&strong),
+            peak(&light)
+        );
+        unsafe { nf_destroy(ctx_light) };
+        unsafe { nf_destroy(ctx_strong) };
+    }
+}

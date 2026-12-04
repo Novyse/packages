@@ -1,0 +1,44 @@
+name: novyse_audio
+description: "Client-side noise reduction for the captured microphone."
+publish_to: "none"
+version: 0.1.0
+
+environment:
+  sdk: ^3.13.2
+  flutter: ">=3.35.0"
+
+dependencies:
+  flutter:
+    sdk: flutter
+  flutter_webrtc:
+    git:
+      url: https://github.com/SamueleOrazioDurante/flutter-webrtc.git
+      ref: be27134694831257075c107fe0284c29463de4bd
+  web: ^1.1.1
+
+dev_dependencies:
+  flutter_lints: ^6.0.0
+  flutter_test:
+    sdk: flutter
+
+flutter:
+  assets:
+    - assets/novyse_audio.wasm
+    - assets/novyse_audio_worklet.js
+
+  plugin:
+    platforms:
+      android:
+        package: com.novyse.audio
+        pluginClass: NovyseAudioPlugin
+      ios:
+        pluginClass: NovyseAudioPlugin
+      macos:
+        pluginClass: NovyseAudioPlugin
+      linux:
+        pluginClass: NovyseAudioPlugin
+      windows:
+        pluginClass: NovyseAudioPlugin
+      web:
+        pluginClass: NovyseAudioWeb
+        fileName: novyse_audio_web_plugin.dart

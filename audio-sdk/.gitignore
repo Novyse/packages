@@ -1,0 +1,6 @@
+rust/target/
+flutter/.dart_tool/
+flutter/build/
+flutter/.flutter-plugins-dependencies
+flutter/*/build/
+flutter/**/generated_plugin_registrant.*
