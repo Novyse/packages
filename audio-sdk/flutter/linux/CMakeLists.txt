@@ -21,10 +21,6 @@ else()
   message(WARNING "novyse_audio: crate not found, noise reduction will be unavailable")
 endif()
 
-if(NOT DEFINED INSTALL_BUNDLE_LIB_DIR OR INSTALL_BUNDLE_LIB_DIR STREQUAL "")
-  set(INSTALL_BUNDLE_LIB_DIR "${CMAKE_INSTALL_PREFIX}/lib")
-endif()
-
 set(PLUGIN_NAME "${PROJECT_NAME}_plugin")
 
 add_library(${PLUGIN_NAME} SHARED
@@ -79,18 +75,13 @@ target_link_libraries(${PLUGIN_NAME} PRIVATE flutter)
 target_link_libraries(${PLUGIN_NAME} PRIVATE PkgConfig::GTK)
 target_link_libraries(${PLUGIN_NAME} PRIVATE ${CMAKE_DL_LIBS})
 
-# Installed by the app next to the other plugin libraries.
+# Bundled by the Flutter app via PLUGIN_BUNDLED_LIBRARIES.
+# Do not call install() here: INSTALL_BUNDLE_LIB_DIR is set only after plugins
+# are included, so DESTINATION would be empty and CMake fails configure.
 if(EXISTS "${NOVYSE_AUDIO_LIB}")
   set(novyse_audio_bundled_libraries
     "${NOVYSE_AUDIO_LIB}"
     PARENT_SCOPE)
-  install(FILES "${NOVYSE_AUDIO_LIB}"
-    DESTINATION "${INSTALL_BUNDLE_LIB_DIR}"
-    COMPONENT Runtime)
 else()
   set(novyse_audio_bundled_libraries PARENT_SCOPE)
 endif()
-
-install(TARGETS ${PLUGIN_NAME}
-  LIBRARY DESTINATION "${INSTALL_BUNDLE_LIB_DIR}"
-  COMPONENT Runtime)

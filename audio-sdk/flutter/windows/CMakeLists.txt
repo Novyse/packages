@@ -50,23 +50,15 @@ target_include_directories(${PLUGIN_NAME} PRIVATE
 target_include_directories(${PLUGIN_NAME} PRIVATE
   "${CMAKE_CURRENT_SOURCE_DIR}/../src/screen_audio"
   "${CMAKE_CURRENT_SOURCE_DIR}/../src/screen_audio/windows")
-target_link_libraries(${PLUGIN_NAME} PRIVATE ole32 oleaut32 uuid avrt mmdevapi)
+# winmm: timeBeginPeriod/timeEndPeriod; runtimeobject: RoInitialize/RoUninitialize
+target_link_libraries(${PLUGIN_NAME} PRIVATE
+  ole32 oleaut32 uuid avrt mmdevapi winmm runtimeobject)
 
 target_link_libraries(${PLUGIN_NAME} PRIVATE flutter flutter_wrapper_plugin)
-
-# Installed by the app next to the other plugin libraries, which on Windows is
-# the bundle directory itself.
 if(EXISTS "${NOVYSE_AUDIO_LIB}")
   set(novyse_audio_bundled_libraries
     "${NOVYSE_AUDIO_LIB}"
     PARENT_SCOPE)
-  install(FILES "${NOVYSE_AUDIO_LIB}"
-    DESTINATION "${INSTALL_BUNDLE_LIB_DIR}"
-    COMPONENT Runtime)
 else()
   set(novyse_audio_bundled_libraries PARENT_SCOPE)
 endif()
-
-install(TARGETS ${PLUGIN_NAME}
-  ARCHIVE DESTINATION "${INSTALL_BUNDLE_LIB_DIR}"
-  COMPONENT Runtime)
