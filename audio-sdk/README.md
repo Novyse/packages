@@ -15,3 +15,9 @@ device, no server takes part.
 
 The app only selects the node (`NoiseNode.off/light/strong/heavy`); the samples
 never cross the Dart boundary on any platform.
+
+## Optional: DeepFilterNet (`heavy`) on desktop
+
+`heavy` is not in the app bundle, so desktop installs it on demand.
+
+See [docs/deepfilternet.md](docs/deepfilternet.md) for how to install it.
