@@ -37,12 +37,20 @@ android {
 dependencies {
     implementation "androidx.annotation:annotation:1.9.1"
     implementation project(path: ":flutter_webrtc")
+    // NovyseAudioProcessing implements a flutter_webrtc interface whose signature exposes
+    // WebRTC types, and flutter_webrtc keeps this artifact on its implementation classpath.
+    // Keep the version in sync with flutter_webrtc's android/build.gradle.
+    implementation "io.github.webrtc-sdk:android:150.7871.09"
 }
 
 def abiTargets = [
         "arm64-v8a"  : "aarch64-linux-android",
         "armeabi-v7a": "armv7-linux-androideabi",
         "x86_64"     : "x86_64-linux-android",
+]
+// The NDK names the 32-bit ARM toolchain armv7a-* while the Rust target is armv7-*.
+def clangTriple = [
+        "armv7-linux-androideabi": "armv7a-linux-androideabi",
 ]
 def crateDir = new File(
         project.projectDir.canonicalFile.parentFile.parentFile, "rust")
@@ -57,14 +65,15 @@ tasks.register("cargoBuild") {
         def ndk = android.ndkDirectory
         def toolchain = file("${ndk}/toolchains/llvm/prebuilt/${hostTag}/bin")
         abiTargets.each { abi, target ->
-            def clang = file("${toolchain}/${target}${apiLevel}-clang")
+            def clang = file("${toolchain}/${clangTriple.get(target, target)}${apiLevel}-clang")
             def cargoTarget = target.replace("-", "_").toUpperCase(Locale.ROOT)
-            exec {
+            // Gradle 9 removed Project.exec(); providers.exec is its supported replacement.
+            providers.exec {
                 workingDir project.projectDir
                 environment "CARGO_TARGET_${cargoTarget}_LINKER", clang.absolutePath
                 commandLine "cargo", "build", "--release", "--target", target,
                         "--manifest-path", "${crateDir}/Cargo.toml"
-            }
+            }.result.get()
             copy {
                 from "${crateDir}/target/${target}/release/libnovyse_audio.so"
                 into "${project.projectDir}/src/main/jniLibs/${abi}"
