@@ -15,6 +15,11 @@ dependencies:
       url: https://github.com/SamueleOrazioDurante/flutter-webrtc.git
       ref: main
   ffi: ^2.1.0
+  archive: ^4.6.0
+  crypto: ^3.0.8
+  dio: ^5.8.0
+  path: ^1.9.1
+  path_provider: ^2.1.6
   web: ^1.1.1
 
 dev_dependencies:

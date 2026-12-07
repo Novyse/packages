@@ -1,3 +1,4 @@
+export 'dfn_installer.dart';
 export 'screen_audio.dart';
 
 import 'src/novyse_audio_stub.dart'
