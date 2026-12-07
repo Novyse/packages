@@ -55,9 +55,14 @@ def clangTriple = [
 def crateDir = new File(
         project.projectDir.canonicalFile.parentFile.parentFile, "rust")
 def apiLevel = 24
-def hostTag = System.getProperty("os.name").toLowerCase(Locale.ROOT).contains("mac")
+def osName = System.getProperty("os.name").toLowerCase(Locale.ROOT)
+def hostTag = osName.contains("mac")
         ? "darwin-x86_64"
+        : osName.contains("win")
+        ? "windows-x86_64"
         : "linux-x86_64"
+// Rustc on Windows must invoke the NDK's .cmd wrapper, not the bash shim.
+def clangExt = osName.contains("win") ? ".cmd" : ""
 
 tasks.register("cargoBuild") {
     description = "Builds the novyse_audio crate for every Android ABI."
@@ -65,7 +70,11 @@ tasks.register("cargoBuild") {
         def ndk = android.ndkDirectory
         def toolchain = file("${ndk}/toolchains/llvm/prebuilt/${hostTag}/bin")
         abiTargets.each { abi, target ->
-            def clang = file("${toolchain}/${clangTriple.get(target, target)}${apiLevel}-clang")
+            def clang = file("${toolchain}/${clangTriple.get(target, target)}${apiLevel}-clang${clangExt}")
+            if (!clang.exists()) {
+                throw new GradleException(
+                        "NDK clang linker not found for ${target}: ${clang.absolutePath}")
+            }
             def cargoTarget = target.replace("-", "_").toUpperCase(Locale.ROOT)
             // Gradle 9 removed Project.exec(); providers.exec is its supported replacement.
             providers.exec {
