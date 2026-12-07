@@ -46,6 +46,10 @@ class _WebPlatform implements NovyseAudioPlatform {
     }
     return _supported;
   }
+
+  /// No pack in the browser: everything ships in the wasm module.
+  @override
+  Future<bool> useDataDirectory(String path) async => false;
 }
 
 /// Whether the browser can run the node at all: a worklet global scope and a

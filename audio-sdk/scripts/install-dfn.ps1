@@ -7,11 +7,14 @@
 
     .\install-dfn.ps1            # download the prebuilt library
     .\install-dfn.ps1 -Build     # build libdf from upstream sources instead
+    .\install-dfn.ps1 -Dev       # install for the development build
     .\install-dfn.ps1 -Force     # install again
     .\install-dfn.ps1 -Dir DIR   # install somewhere else
 
-  Same result as install-dfn.sh in Git Bash: the files land in the directory
-  the client reads, so nobody has to search for a path afterwards.
+  Same result as install-dfn.sh in Git Bash: the files land in
+  <app data>\audio\dfn, inside the folder the client already owns, so nobody
+  has to search for a path afterwards and uninstalling removes the pack. The
+  default is the production build; -Dev writes to the development one.
 
   Run it as:
     powershell -ExecutionPolicy Bypass -File install-dfn.ps1
@@ -22,6 +25,7 @@
 [CmdletBinding()]
 param(
     [switch]$Build,
+    [switch]$Dev,
     [switch]$Force,
     [string]$Dir,
     [switch]$Help
@@ -82,11 +86,13 @@ if ($env:PROCESSOR_ARCHITECTURE -ne 'AMD64') {
 # --- destination ----------------------------------------------------------
 
 if (-not $Dir) {
-    $localAppData = [Environment]::GetFolderPath('LocalApplicationData')
-    if (-not $localAppData) {
-        $localAppData = Join-Path $env:USERPROFILE 'AppData\Local'
+    # path_provider_windows: Roaming AppData\CompanyName\ProductName.
+    $roaming = [Environment]::GetFolderPath('ApplicationData')
+    if (-not $roaming) {
+        $roaming = Join-Path $env:USERPROFILE 'AppData\Roaming'
     }
-    $Dir = Join-Path $localAppData 'Novyse\audio\dfn'
+    $product = if ($Dev) { 'Novyse.dev' } else { 'Novyse' }
+    $Dir = Join-Path $roaming "Novyse\$product\audio\dfn"
 }
 $Dir = [System.IO.Path]::GetFullPath($Dir)
 

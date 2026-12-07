@@ -33,13 +33,12 @@ class NovyseAudio {
   /// Whether the node can run on this platform.
   static bool get available => _platform.available;
 
-  /// Whether this build carries [node].
+  /// Whether [node] can run here.
   ///
-  /// Unlike [available], which only says the filter is installed at all, this
-  /// answers per node: the web build ships RNNoise only, so `heavy` is
-  /// reported unsupported instead of being offered and silently degrading to
-  /// `light`. It describes the build, not whether the library loaded right now
-  /// (a missing library only turns the filter off at runtime).
+  /// `light` and `strong` ship with the build. `heavy` is DeepFilterNet, which
+  /// the user installs separately (`audio-sdk/scripts/install-dfn.sh`): this
+  /// probes the pack once, loads the model off the audio thread (~200 ms) and
+  /// caches the answer for the process. The web build has no `heavy` at all.
   static bool supports(NoiseNode node) => _platform.supports(node);
 
   /// Selects the node for the next capture frame.
@@ -49,6 +48,19 @@ class NovyseAudio {
   /// crate applies on its next frame. Returns false when the filter is not
   /// available, which the caller treats as "filter off".
   static Future<bool> setNode(NoiseNode node) => _platform.setNode(node);
+
+  /// The directory the app keeps its data in, normally
+  /// `getApplicationSupportDirectory()`.
+  ///
+  /// The DeepFilterNet pack is looked up in `<path>/audio/dfn`, inside the
+  /// folder the app already owns: uninstalling the app removes the pack with
+  /// everything else, and the development and production builds keep their own
+  /// copies. Call it once at startup, before anything asks for [supports]:
+  /// a probe that already ran is repeated against the new directory.
+  ///
+  /// Returns false where a pack cannot be loaded at all (web, mobile).
+  static Future<bool> useDataDirectory(String path) =>
+      _platform.useDataDirectory(path);
 }
 
 /// Implemented by every platform: the native bridge and the web worklet.
@@ -59,4 +71,6 @@ abstract interface class NovyseAudioPlatform {
   bool supports(NoiseNode node);
 
   Future<bool> setNode(NoiseNode node);
+
+  Future<bool> useDataDirectory(String path);
 }

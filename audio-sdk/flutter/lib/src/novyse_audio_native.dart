@@ -1,6 +1,8 @@
 import 'dart:ffi';
 import 'dart:io';
 
+import 'package:ffi/ffi.dart';
+
 import '../novyse_audio.dart';
 
 /// Android, iOS, macOS, Linux and Windows: the crate's `nf_set_mode_global`.
@@ -9,6 +11,9 @@ final NovyseAudioPlatform platform = _NativePlatform();
 class _NativePlatform implements NovyseAudioPlatform {
   bool _tried = false;
   int Function(int mode)? _setModeGlobal;
+  int Function()? _heavyAvailable;
+  int Function(Pointer<Utf8> path)? _setDataDir;
+  int? _heavy;
 
   @override
   bool get available {
@@ -16,11 +21,23 @@ class _NativePlatform implements NovyseAudioPlatform {
     return _setModeGlobal != null;
   }
 
-  /// The crate ships without DeepFilterNet (the `deep` feature is off), so
-  /// `heavy` is not part of this build. The selector keeps the option visible
-  /// but disabled on desktop until the download/sidecar path exists.
+  /// `light` and `strong` are part of the build; `heavy` is the DeepFilterNet
+  /// pack the user installs, which the crate probes once per process.
+  ///
+  /// The probe loads the model (~200 ms) on this thread, never on the audio
+  /// one, and caches the answer: a second call is free.
   @override
-  bool supports(NoiseNode node) => node != NoiseNode.heavy;
+  bool supports(NoiseNode node) {
+    if (node != NoiseNode.heavy) return true;
+    final cached = _heavy;
+    if (cached != null) return cached == 1;
+    _load();
+    final probe = _heavyAvailable;
+    if (probe == null) return false;
+    final result = probe();
+    _heavy = result;
+    return result == 1;
+  }
 
   @override
   Future<bool> setNode(NoiseNode node) async {
@@ -28,8 +45,26 @@ class _NativePlatform implements NovyseAudioPlatform {
     final setModeGlobal = _setModeGlobal;
     if (setModeGlobal == null) return false;
     // 0 applied, -2 stored until the capture context attaches: both mean the
-    // mode was accepted.
-    return setModeGlobal(node.index) >= 0;
+    // mode was accepted. Only -1 is a refusal.
+    return setModeGlobal(node.index) != -1;
+  }
+
+  /// The pack is looked up in `<path>/audio/dfn`; the crate never guesses the
+  /// app identity, so this is the only source of that directory.
+  @override
+  Future<bool> useDataDirectory(String path) async {
+    _load();
+    final setDataDir = _setDataDir;
+    if (setDataDir == null) return false;
+    final native = path.toNativeUtf8();
+    try {
+      if (setDataDir(native) != 0) return false;
+    } finally {
+      calloc.free(native);
+    }
+    // The previous answer was for another directory: ask again on next probe.
+    _heavy = null;
+    return true;
   }
 
   void _load() {
@@ -44,6 +79,27 @@ class _NativePlatform implements NovyseAudioPlatform {
           );
     } on ArgumentError {
       _setModeGlobal = null;
+    }
+    try {
+      _setDataDir = library
+          .lookupFunction<
+            Int32 Function(Pointer<Utf8>),
+            int Function(Pointer<Utf8>)
+          >('nf_set_data_dir');
+    } on ArgumentError {
+      // An older crate that guesses the directory itself: the pack under the
+      // app data folder is not found, so `heavy` stays unsupported.
+      _setDataDir = null;
+    }
+    try {
+      _heavyAvailable = library
+          .lookupFunction<Int32 Function(), int Function()>(
+            'nf_heavy_available',
+          );
+    } on ArgumentError {
+      // An older crate without the probe: `heavy` stays unsupported instead
+      // of being offered and silently degrading to `light`.
+      _heavyAvailable = null;
     }
   }
 

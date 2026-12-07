@@ -12,4 +12,8 @@ class _StubPlatform implements NovyseAudioPlatform {
 
   @override
   Future<bool> setNode(NoiseNode node) async => false;
+
+  /// No pack on this target: nothing to point at.
+  @override
+  Future<bool> useDataDirectory(String path) async => false;
 }

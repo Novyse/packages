@@ -16,6 +16,12 @@ device, no server takes part.
 The app only selects the node (`NoiseNode.off/light/strong/heavy`); the samples
 never cross the Dart boundary on any platform.
 
+`heavy` (DeepFilterNet3) is not in the binaries: the client loads the pack the
+user installs with `scripts/install-dfn.sh` (see `docs/deepfilternet.md`) and
+offers the node only when the probe succeeds. The pack lives in
+`<app support>/audio/dfn`, the directory the app passes at startup with
+`NovyseAudio.useDataDirectory`; uninstalling the app removes it with the rest.
+
 ## Optional: DeepFilterNet (`heavy`) on desktop
 
 `heavy` is not in the app bundle, so desktop installs it on demand.

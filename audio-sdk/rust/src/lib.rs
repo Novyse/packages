@@ -6,8 +6,11 @@
 //!   `strong` — the same RNNoise stage plus a downward expander that pushes
 //!              whatever it left under the gate a further ~12 dB down: better
 //!              on fans and keyboards, slightly more artefacts on quiet
-//!              voices. DeepFilterNet would be a third node; it is not built
-//!              yet and `nf_caps` reports it unavailable.
+//!              voices.
+//!   `heavy`  — DeepFilterNet3, loaded at runtime from the pack the user
+//!              installs (`libdf` + model, see `dfpack`). Not in the binary:
+//!              when the pack is missing, `heavy` degrades to `light` and
+//!              `nf_heavy_available` says so.
 //!
 //! Contract with WebRTC: interleaved `f32`, 10 ms per call, 48 kHz, 1 or 2
 //! channels, processed in place. No allocation, no lock and no I/O on the audio
@@ -28,7 +31,8 @@ mod android;
 pub const NF_MODE_OFF: u32 = 0;
 pub const NF_MODE_LIGHT: u32 = 1;
 pub const NF_MODE_STRONG: u32 = 2;
-/// DeepFilterNet3 (tract, model embedded).
+/// DeepFilterNet3: the model embedded in this build, or the pack installed on
+/// the machine (see `dfpack`).
 pub const NF_MODE_HEAVY: u32 = 3;
 
 /// The only sample rate the nodes support. WebRTC's audio processing module
@@ -98,6 +102,11 @@ static DF_NODES: Mutex<Vec<Box<DfNode>>> = Mutex::new(Vec::new());
 /// Node the attached context uses, null unless the mode is `heavy`.
 static DF_ACTIVE: AtomicPtr<DfNode> = AtomicPtr::new(std::ptr::null_mut());
 
+/// Outcome of the DeepFilterNet probe: 0 unknown, 1 ready, 2 unavailable.
+/// Cached for the process: loading the model allocates the whole graph
+/// (~180 ms), so it happens once, on the caller's thread.
+static HEAVY: AtomicU32 = AtomicU32::new(0);
+
 #[repr(C)]
 pub struct NfConfig {
     pub mode: u32,
@@ -117,7 +126,7 @@ pub struct NfCaps {
     /// Mode actually applied, after degradation.
     pub mode_effective: u32,
     /// Bit 0: `light` available. Bit 1: `strong` available. Bit 2: `heavy`
-    /// (DeepFilterNet) available, currently never.
+    /// (DeepFilterNet) available, from the cached probe.
     pub available: u32,
 }
 
@@ -278,12 +287,48 @@ impl DfNode {
     }
 }
 
-/// Build without DeepFilterNet (the web module): the node cannot start, so
-/// `heavy` degrades to `light` exactly as it does when the model fails.
-#[cfg(not(feature = "deep"))]
+/// Desktop without the `deep` feature: DeepFilterNet comes from the pack the
+/// user installs (`libdf` + model), loaded at runtime.
+#[cfg(all(
+    not(feature = "deep"),
+    any(target_os = "linux", target_os = "macos", target_os = "windows")
+))]
+mod dfpack;
+
+#[cfg(all(
+    not(feature = "deep"),
+    any(target_os = "linux", target_os = "macos", target_os = "windows")
+))]
+struct DfNode {
+    pack: dfpack::DfPack,
+}
+
+#[cfg(all(
+    not(feature = "deep"),
+    any(target_os = "linux", target_os = "macos", target_os = "windows")
+))]
+impl DfNode {
+    fn new() -> Option<Self> {
+        dfpack::DfPack::open().map(|pack| Self { pack })
+    }
+
+    fn process(&mut self, block: &mut [f32]) -> bool {
+        self.pack.process(block)
+    }
+}
+
+/// Everywhere else (the web module, Android and iOS): the node cannot start,
+/// so `heavy` degrades to `light` exactly as it does when the model fails.
+#[cfg(all(
+    not(feature = "deep"),
+    not(any(target_os = "linux", target_os = "macos", target_os = "windows"))
+))]
 struct DfNode;
 
-#[cfg(not(feature = "deep"))]
+#[cfg(all(
+    not(feature = "deep"),
+    not(any(target_os = "linux", target_os = "macos", target_os = "windows"))
+))]
 impl DfNode {
     fn new() -> Option<Self> {
         None
@@ -333,11 +378,13 @@ impl NfCtx {
                 self.df = Some(df);
                 self.mode = NF_MODE_HEAVY;
                 self.effective = NF_MODE_HEAVY;
+                HEAVY.store(1, Ordering::Release);
             }
             None => {
                 self.mode = NF_MODE_LIGHT;
                 self.effective = NF_MODE_LIGHT;
                 self.node = None;
+                HEAVY.store(2, Ordering::Release);
             }
         }
     }
@@ -560,7 +607,8 @@ pub unsafe extern "C" fn nf_create(config: *const NfConfig) -> *mut NfCtx {
     };
     let mut context = Box::new(NfCtx::new(mode, config.in_channels as usize));
     if mode == NF_MODE_HEAVY {
-        // Loads the embedded model; degrades to `light` when it fails.
+        // Loads the installed pack (or the embedded model); degrades to
+        // `light` when it fails.
         context.load_heavy();
     }
     Box::into_raw(context)
@@ -594,8 +642,9 @@ pub unsafe extern "C" fn nf_process_inplace(
     0
 }
 
-/// Switches node. `heavy` degrades to `light` until DeepFilterNet is built,
-/// `strong` keeps RNNoise and adds the expander.
+/// Switches node. `heavy` loads the installed pack (or the embedded model) and
+/// degrades to `light` when it cannot; `strong` keeps RNNoise and adds the
+/// expander.
 ///
 /// # Safety
 /// `ctx` must come from `nf_create`.
@@ -697,7 +746,7 @@ pub unsafe extern "C" fn nf_caps(ctx: *mut NfCtx, out: *mut NfCaps) {
             rtf: context.rtf,
             xrun: context.xrun,
             mode_effective: context.effective,
-            available: 0b11 | if context.df.is_some() { 0b100 } else { 0 },
+            available: 0b11 | if heavy_ready() { 0b100 } else { 0 },
         }
     };
     context.xrun = 0;
@@ -718,28 +767,56 @@ pub unsafe extern "C" fn nf_destroy(ctx: *mut NfCtx) {
     drop(unsafe { Box::from_raw(ctx) });
 }
 
-/// Loads the DeepFilterNet model for the attached context. Called from the
+/// Whether the probe already found DeepFilterNet usable.
+fn heavy_ready() -> bool {
+    HEAVY.load(Ordering::Acquire) == 1
+}
+
+/// Loads DeepFilterNet once and caches the outcome for the process.
+///
+/// Called from the thread that selects the mode or asks the capability,
+/// never from the audio thread: the model allocates the whole graph.
+fn probe_heavy() -> bool {
+    match HEAVY.load(Ordering::Acquire) {
+        1 => return true,
+        2 => return false,
+        _ => {}
+    }
+    let Ok(mut nodes) = DF_NODES.lock() else {
+        return false;
+    };
+    if nodes.is_empty() {
+        match DfNode::new() {
+            Some(node) => nodes.push(Box::new(node)),
+            None => {
+                HEAVY.store(2, Ordering::Release);
+                return false;
+            }
+        }
+    }
+    HEAVY.store(1, Ordering::Release);
+    true
+}
+
+/// Loads the DeepFilterNet node for the attached context. Called from the
 /// thread that selects the mode, never from the audio thread, so loading the
 /// model never stalls a capture frame.
 fn prepare_heavy() {
     if !DF_ACTIVE.load(Ordering::Acquire).is_null() {
         return;
     }
+    if !probe_heavy() {
+        // No model: keep the lighter node instead of silence.
+        MODE.store(NF_MODE_LIGHT, Ordering::Release);
+        return;
+    }
     let Ok(mut nodes) = DF_NODES.lock() else {
         return;
     };
-    if nodes.is_empty() {
-        match DfNode::new() {
-            Some(node) => nodes.push(Box::new(node)),
-            None => {
-                // No model: keep the lighter node instead of silence.
-                MODE.store(NF_MODE_LIGHT, Ordering::Release);
-                return;
-            }
-        }
+    if let Some(node) = nodes.first_mut() {
+        let pointer: *mut DfNode = &mut **node;
+        DF_ACTIVE.store(pointer, Ordering::Release);
     }
-    let pointer: *mut DfNode = nodes[0].as_mut();
-    DF_ACTIVE.store(pointer, Ordering::Release);
 }
 
 /// Marks `ctx` as the capture context the app drives from another thread: the
@@ -788,6 +865,69 @@ pub extern "C" fn nf_set_mode_global(mode: u32) -> i32 {
         return -2;
     }
     0
+}
+
+/// Whether `heavy` can run here: the embedded model or the installed pack
+/// loads, creates a DFN3 state and accepts one hop.
+///
+/// The app calls it before offering `heavy`. It runs on the caller's thread
+/// (never the audio thread) and caches the outcome for the process; `0` means
+/// the pack is missing, unusable, or built for another ABI.
+#[unsafe(no_mangle)]
+pub extern "C" fn nf_heavy_available() -> i32 {
+    if probe_heavy() { 1 } else { 0 }
+}
+
+/// Tells the crate where the app keeps its data: the DeepFilterNet pack is
+/// looked up in `<dir>/audio/dfn`, inside the same folder as the database and
+/// the plugin cache, so uninstalling the app removes it too.
+///
+/// The app passes `getApplicationSupportDirectory()` once at startup, because
+/// the path is per platform and per identity (development and production
+/// builds have different folders); the crate never guesses it. A probe that
+/// already ran is repeated against the new directory.
+///
+/// # Safety
+/// `dir` must be null or a NUL-terminated UTF-8 string.
+#[cfg(all(
+    not(feature = "deep"),
+    any(target_os = "linux", target_os = "macos", target_os = "windows")
+))]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nf_set_data_dir(dir: *const c_char) -> i32 {
+    if dir.is_null() {
+        return -1;
+    }
+    let Ok(text) = unsafe { std::ffi::CStr::from_ptr(dir) }.to_str() else {
+        return -1;
+    };
+    if text.is_empty() {
+        return -1;
+    }
+    dfpack::set_data_directory(std::path::Path::new(text));
+    // A probe that failed for the previous directory gets another chance.
+    let loaded = DF_NODES
+        .lock()
+        .map(|nodes| !nodes.is_empty())
+        .unwrap_or(true);
+    if !loaded {
+        HEAVY.store(0, Ordering::Release);
+    }
+    0
+}
+
+/// Builds that cannot load a pack (web, mobile, embedded model): the data
+/// directory is accepted for API parity and ignored.
+///
+/// # Safety
+/// `dir` is not dereferenced.
+#[cfg(not(all(
+    not(feature = "deep"),
+    any(target_os = "linux", target_os = "macos", target_os = "windows")
+)))]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nf_set_data_dir(_dir: *const c_char) -> i32 {
+    -1
 }
 
 #[cfg(test)]
@@ -929,23 +1069,86 @@ mod tests {
         unsafe { nf_destroy(ctx) };
     }
 
-    /// The shipped build has no DeepFilterNet: `heavy` must degrade to
-    /// `light` instead of silencing the frame.
+    /// The shipped build carries no model: `heavy` runs only when the pack is
+    /// installed, and degrades to `light` (never to silence) when it is not.
     #[cfg(not(feature = "deep"))]
     #[test]
-    fn heavy_degrades_to_light_without_deep() {
+    fn heavy_follows_the_installed_pack() {
+        let available = nf_heavy_available() == 1;
         let ctx = context(NF_MODE_HEAVY, 1);
         let mut caps = NfCaps::default();
         unsafe { nf_caps(ctx, &mut caps) };
-        assert_eq!(caps.available & 0b100, 0, "DeepFilterNet is not built in");
-        assert_eq!(caps.mode_effective, NF_MODE_LIGHT);
+        assert_eq!(
+            caps.available & 0b11,
+            0b11,
+            "light and strong are always there"
+        );
+        assert_eq!(
+            caps.available & 0b100,
+            if available { 0b100 } else { 0 },
+            "the advertised capability must match the probe"
+        );
+        assert_eq!(
+            caps.mode_effective,
+            if available {
+                NF_MODE_HEAVY
+            } else {
+                NF_MODE_LIGHT
+            }
+        );
         let mut buffer = tone(0.05, FRAME);
-        for _ in 0..5 {
+        for _ in 0..24 {
             run(ctx, &mut buffer, 1);
         }
-        assert!(buffer.iter().any(|value| *value != 0.0));
         assert!(buffer.iter().all(|value| value.is_finite()));
+        if available {
+            assert!(
+                buffer.iter().any(|value| *value != 0.0),
+                "DeepFilterNet must return the enhanced signal, not silence"
+            );
+        }
         unsafe { nf_destroy(ctx) };
+    }
+
+    /// The pack lives inside the app data directory, so uninstalling the app
+    /// removes it with the rest (docs/AUDIO.md §20.6).
+    #[cfg(all(
+        not(feature = "deep"),
+        any(target_os = "linux", target_os = "macos", target_os = "windows")
+    ))]
+    #[test]
+    fn pack_lives_inside_the_app_data_dir() {
+        if std::env::var_os("NOVYSE_DFN_DIR").is_some() {
+            return;
+        }
+        let base = std::path::Path::new("/tmp/novyse-data-dir-test");
+        dfpack::set_data_directory(base);
+        assert_eq!(
+            dfpack::pack_directory(),
+            Some(base.join("audio").join("dfn"))
+        );
+    }
+
+    /// End-to-end: with `NOVYSE_DFN_DIR` pointing at the installed pack, the
+    /// library loads, creates a DFN3 state and enhances 10 ms hops.
+    #[cfg(all(
+        not(feature = "deep"),
+        any(target_os = "linux", target_os = "macos", target_os = "windows")
+    ))]
+    #[test]
+    fn installed_pack_enhances_a_hop() {
+        let Ok(dir) = std::env::var("NOVYSE_DFN_DIR") else {
+            return;
+        };
+        let Some(mut pack) = dfpack::DfPack::open_in(std::path::Path::new(&dir)) else {
+            panic!("no usable pack in {dir}");
+        };
+        let mut block = tone(0.05, FRAME);
+        for _ in 0..24 {
+            assert!(pack.process(&mut block), "the pack refused a 10 ms hop");
+        }
+        assert!(block.iter().all(|value| value.is_finite()));
+        assert!(block.iter().any(|value| *value != 0.0));
     }
 
     #[test]

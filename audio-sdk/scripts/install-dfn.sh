@@ -3,11 +3,13 @@
 #
 #   ./install-dfn.sh              # download the prebuilt library (no toolchain)
 #   ./install-dfn.sh --build      # build libdf from upstream sources instead
+#   ./install-dfn.sh --dev        # install for the development build
 #   ./install-dfn.sh --force      # install again
 #   ./install-dfn.sh --dir DIR    # install somewhere else
 #
-# Either path puts the same two files where the client looks for them, so nobody
-# has to search for a path afterwards.
+# Either path puts the same two files in <app data>/audio/dfn, inside the folder
+# the client already owns: uninstalling the app removes the pack with it.
+# The default is the production build; --dev writes to the development one.
 set -eu
 
 MODEL_NAME=DeepFilterNet3_onnx.tar.gz
@@ -17,13 +19,15 @@ DFN_REPO=https://github.com/Rikorose/DeepFilterNet.git
 
 build=0
 force=0
+dev=0
 dest=
 
-usage() { sed -n '2,9p' "$0" | sed 's/^# \{0,1\}//'; }
+usage() { sed -n '2,11p' "$0" | sed 's/^# \{0,1\}//'; }
 
 while [ $# -gt 0 ]; do
   case "$1" in
     --build) build=1; shift ;;
+    --dev) dev=1; shift ;;
     --force) force=1; shift ;;
     --dir)
       [ $# -ge 2 ] || { echo "--dir needs a path" >&2; exit 2; }
@@ -72,12 +76,20 @@ wheel_url="https://files.pythonhosted.org/packages/$wheel_dir/$wheel"
 
 if [ -z "$dest" ]; then
   case "$platform" in
-    linux)   dest="${XDG_DATA_HOME:-$HOME/.local/share}/novyse/audio/dfn" ;;
-    macos)   dest="$HOME/Library/Application Support/novyse/audio/dfn" ;;
+    linux)
+      # path_provider_linux: $XDG_DATA_HOME/<application id>.
+      if [ "$dev" -eq 1 ]; then id=com.novyse.dev.novyse; else id=com.novyse.novyse; fi
+      dest="${XDG_DATA_HOME:-$HOME/.local/share}/$id/audio/dfn" ;;
+    macos)
+      # path_provider_foundation: Application Support/<bundle id>.
+      if [ "$dev" -eq 1 ]; then id=com.novyse.dev; else id=com.novyse; fi
+      dest="$HOME/Library/Application Support/$id/audio/dfn" ;;
     windows)
+      # path_provider_windows: Roaming AppData\CompanyName\ProductName.
       # Git Bash may report a native path (C:\Users\...) with backslashes.
-      win_local="${LOCALAPPDATA:-$USERPROFILE/AppData/Local}"
-      dest="$(printf '%s' "$win_local" | sed 's|\\|/|g')/Novyse/audio/dfn" ;;
+      if [ "$dev" -eq 1 ]; then product=Novyse.dev; else product=Novyse; fi
+      win_roaming="${APPDATA:-$USERPROFILE/AppData/Roaming}"
+      dest="$(printf '%s' "$win_roaming" | sed 's|\\|/|g')/Novyse/$product/audio/dfn" ;;
   esac
 fi
 

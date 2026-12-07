@@ -20,6 +20,11 @@ ndarray = { version = "0.17", optional = true }
 [target.'cfg(target_os = "android")'.dependencies]
 jni = "0.21"
 
+# DeepFilterNet from the pack installed on the machine: desktop only, the web
+# module and the mobile builds never load code from disk.
+[target.'cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))'.dependencies]
+libloading = "0.8"
+
 [profile.release]
 lto = true
 codegen-units = 1
