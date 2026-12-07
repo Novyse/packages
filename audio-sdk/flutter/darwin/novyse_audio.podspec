@@ -16,7 +16,8 @@ RNNoise and DeepFilterNet run on WebRTC's capture path, before Opus.
   s.source_files     = 'Classes/**/*.{h,m}'
   s.public_header_files = 'Classes/NovyseAudioPlugin.h'
 
-  s.dependency 'Flutter'
+  s.ios.dependency 'Flutter'
+  s.osx.dependency 'FlutterMacOS'
 
   s.ios.deployment_target = '13.0'
   s.osx.deployment_target = '10.15'

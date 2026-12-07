@@ -1,9 +1,6 @@
 #import <Foundation/Foundation.h>
 
-// The plugin reaches flutter_webrtc exclusively through the Objective-C runtime:
-// it must not import or link WebRTC, because flutter_webrtc may be built with
-// either CocoaPods or Swift Package Manager. These mirror the WebRTC types the
-// capture adapter passes in, under names local to this pod.
+// The plugin reaches flutter_webrtc exclusively through the Objective-C runtime
 @protocol NovyseAudioBuffer <NSObject>
 @property(nonatomic, readonly) size_t frames;
 @property(nonatomic, readonly) size_t channels;
