@@ -7,7 +7,8 @@
 # with `rustup target add`.
 set -e
 
-CRATE="$(cd "$(dirname "$0")/../../rust" && pwd -P)"
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd -P)"
+CRATE="$(cd "$SCRIPT_DIR/../../rust" && pwd -P)"
 OUT="$CRATE/target/framework"
 mkdir -p "$OUT"
 
