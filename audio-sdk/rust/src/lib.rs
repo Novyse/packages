@@ -777,10 +777,16 @@ fn heavy_ready() -> bool {
 /// Called from the thread that selects the mode or asks the capability,
 /// never from the audio thread: the model allocates the whole graph.
 fn probe_heavy() -> bool {
-    match HEAVY.load(Ordering::Acquire) {
-        1 => return true,
-        2 => return false,
-        _ => {}
+    // The app can remove the pack while it runs (the noise option offers it),
+    // so a cached answer holds only while the files are still there.
+    match cached_heavy(HEAVY.load(Ordering::Acquire), heavy_pack_present()) {
+        Some(answer) => {
+            if !answer {
+                HEAVY.store(2, Ordering::Release);
+            }
+            return answer;
+        }
+        None => {}
     }
     let Ok(mut nodes) = DF_NODES.lock() else {
         return false;
@@ -796,6 +802,41 @@ fn probe_heavy() -> bool {
     }
     HEAVY.store(1, Ordering::Release);
     true
+}
+
+/// The cached answer, when it still holds.
+///
+/// A pack that is no longer on disk wins over a probe that once succeeded:
+/// the settings offer to remove it, and without this a process that had loaded
+/// it would keep `heavy` on offer and report it as installed. A failed probe
+/// is trusted only while the files are absent, so a reinstall gets a new
+/// attempt instead of the cached refusal.
+fn cached_heavy(cached: u32, pack_present: bool) -> Option<bool> {
+    match (cached, pack_present) {
+        (_, false) => Some(false),
+        (1, true) => Some(true),
+        _ => None,
+    }
+}
+
+/// Whether this build has a pack to load: the files in the app data directory
+/// for the pack builds, `true` elsewhere (the model is embedded, or there is
+/// no DeepFilterNet at all and `DfNode::new` decides).
+fn heavy_pack_present() -> bool {
+    #[cfg(all(
+        not(feature = "deep"),
+        any(target_os = "linux", target_os = "macos", target_os = "windows")
+    ))]
+    {
+        dfpack::pack_available()
+    }
+    #[cfg(not(all(
+        not(feature = "deep"),
+        any(target_os = "linux", target_os = "macos", target_os = "windows")
+    )))]
+    {
+        true
+    }
 }
 
 /// Loads the DeepFilterNet node for the attached context. Called from the
@@ -871,8 +912,9 @@ pub extern "C" fn nf_set_mode_global(mode: u32) -> i32 {
 /// loads, creates a DFN3 state and accepts one hop.
 ///
 /// The app calls it before offering `heavy`. It runs on the caller's thread
-/// (never the audio thread) and caches the outcome for the process; `0` means
-/// the pack is missing, unusable, or built for another ABI.
+/// (never the audio thread); `0` means the pack is missing, unusable, or built
+/// for another ABI. The answer is cached, but the pack itself is checked on
+/// every call, so removing or installing it changes the answer immediately.
 #[unsafe(no_mangle)]
 pub extern "C" fn nf_heavy_available() -> i32 {
     if probe_heavy() { 1 } else { 0 }
@@ -905,14 +947,10 @@ pub unsafe extern "C" fn nf_set_data_dir(dir: *const c_char) -> i32 {
         return -1;
     }
     dfpack::set_data_directory(std::path::Path::new(text));
-    // A probe that failed for the previous directory gets another chance.
-    let loaded = DF_NODES
-        .lock()
-        .map(|nodes| !nodes.is_empty())
-        .unwrap_or(true);
-    if !loaded {
-        HEAVY.store(0, Ordering::Release);
-    }
+    // A probe that failed for the previous directory, or against a pack that
+    // has since been installed or removed, gets another chance. The nodes stay
+    // (the library is not unloaded): only the answer is recomputed.
+    HEAVY.store(0, Ordering::Release);
     0
 }
 
@@ -959,6 +997,20 @@ mod tests {
                 amplitude * (2.0 * std::f32::consts::PI * 440.0 * index as f32 / 48_000.0).sin()
             })
             .collect()
+    }
+
+    #[test]
+    fn a_removed_pack_is_not_available_any_more() {
+        assert_eq!(cached_heavy(1, true), Some(true));
+        assert_eq!(
+            cached_heavy(1, false),
+            Some(false),
+            "the pack was removed after the probe succeeded"
+        );
+        assert_eq!(cached_heavy(2, false), Some(false));
+        assert_eq!(cached_heavy(2, true), None, "a reinstall retries");
+        assert_eq!(cached_heavy(0, true), None);
+        assert_eq!(cached_heavy(0, false), Some(false));
     }
 
     #[test]

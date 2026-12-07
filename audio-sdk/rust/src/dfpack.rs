@@ -137,6 +137,15 @@ impl Drop for DfPack {
     }
 }
 
+/// Whether the pack is on disk right now: the library and a model of the
+/// pinned size and magic.
+pub(crate) fn pack_available() -> bool {
+    let Some(dir) = pack_directory() else {
+        return false;
+    };
+    dir.join(LIBRARY_NAME).is_file() && model_is_usable(&dir.join(MODEL_NAME))
+}
+
 /// Records the app data directory (`getApplicationSupportDirectory`).
 pub(crate) fn set_data_directory(dir: &Path) {
     if let Ok(mut slot) = DATA_DIR.lock() {
