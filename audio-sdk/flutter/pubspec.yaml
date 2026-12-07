@@ -39,8 +39,10 @@ flutter:
         pluginClass: NovyseAudioPlugin
       ios:
         pluginClass: NovyseAudioPlugin
+        sharedDarwinSource: true
       macos:
         pluginClass: NovyseAudioPlugin
+        sharedDarwinSource: true
       linux:
         pluginClass: NovyseAudioPlugin
       windows:

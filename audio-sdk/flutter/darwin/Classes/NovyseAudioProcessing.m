@@ -29,10 +29,10 @@ static const int32_t kRate = 48000;
 }
 
 // Runs on the audio thread: no allocation, no lock, no I/O.
-- (void)audioProcessingProcess:(RTCAudioBuffer *)audioBuffer {
+- (void)audioProcessingProcess:(id<NovyseAudioBuffer>)audioBuffer {
   if (_ctx == NULL || audioBuffer == nil) return;
-  const int numFrames = audioBuffer.frames;
-  if (numFrames <= 0) return;
+  const size_t numFrames = audioBuffer.frames;
+  if (numFrames == 0) return;
   for (size_t channel = 0; channel < audioBuffer.channels; channel++) {
     float *samples = [audioBuffer rawBufferForChannel:channel];
     if (samples == NULL) continue;
