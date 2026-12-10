@@ -12,6 +12,14 @@
 //!              when the pack is missing, `heavy` degrades to `light` and
 //!              `nf_heavy_available` says so.
 //!
+//! On top of the node, five independent stages can be switched on and tuned
+//! from the settings (`nf_set_filters_global`): a high-pass against rumble and
+//! handling noise, a noise gate, a downward expander, a keystroke attenuator
+//! and the loudness stage. They run whichever node is selected, including `off`, and in a
+//! fixed order — denoise, high-pass, gate, expander, keystroke, loudness —
+//! because the gate and the expander have to see the level as the microphone
+//! delivered it, not the normalised one.
+//!
 //! Contract with WebRTC: interleaved `f32`, 10 ms per call, 48 kHz, 1 or 2
 //! channels, processed in place. No allocation, no lock and no I/O on the audio
 //! thread: the scratch buffers are allocated in `nf_create`.
@@ -26,6 +34,23 @@ use std::sync::Mutex;
 
 #[cfg(target_os = "android")]
 mod android;
+
+mod config;
+mod dsp;
+mod expander;
+mod filters;
+mod gain;
+mod gate;
+mod high_pass;
+mod keystroke;
+mod noise;
+
+pub use config::NfFilters;
+
+use config::FilterParams;
+use filters::{effective, Filters};
+use gain::Gain;
+use noise::Node;
 
 /// Node modes shared with the plugin (see `docs/AUDIO.md`).
 pub const NF_MODE_OFF: u32 = 0;
@@ -70,15 +95,10 @@ impl Clock {
 }
 
 /// 10 ms at 48 kHz. Equal to `nnnoiseless::DenoiseState::FRAME_SIZE`.
-const FRAME: usize = 480;
+pub(crate) const FRAME: usize = 480;
 
-/// Target loudness after the gain stage, -18 dBFS.
-const GAIN_TARGET: f32 = 0.126;
-/// Keep the gain usable for quiet headsets without lifting the noise floor.
-const GAIN_MIN: f32 = 0.15;
-const GAIN_MAX: f32 = 4.0;
 /// -1 dBFS, so the Opus encoder never clips.
-const LIMIT: f32 = 0.891;
+pub(crate) const LIMIT: f32 = 0.891;
 
 // Process-wide state shared with the app, which selects the node from another
 // thread (its settings callback) while the audio thread processes:
@@ -128,111 +148,6 @@ pub struct NfCaps {
     /// Bit 0: `light` available. Bit 1: `strong` available. Bit 2: `heavy`
     /// (DeepFilterNet) available, from the cached probe.
     pub available: u32,
-}
-
-/// RMS gain that replaces WebRTC's automatic gain control.
-struct Gain {
-    smoothed: f32,
-}
-
-impl Gain {
-    fn new() -> Self {
-        Self { smoothed: 1.0 }
-    }
-
-    fn process(&mut self, buffer: &mut [f32]) {
-        if buffer.is_empty() {
-            return;
-        }
-        let mut sum = 0.0f32;
-        for sample in buffer.iter() {
-            sum += *sample * *sample;
-        }
-        let rms = (sum / buffer.len() as f32).sqrt();
-        if rms <= 1e-6 {
-            // Silence: hold the gain instead of ramping it up on noise.
-            return;
-        }
-        let wanted = (GAIN_TARGET / rms).clamp(GAIN_MIN, GAIN_MAX);
-        // Attack fast (10 ms), release slow (500 ms): no pumping.
-        let coefficient = if wanted < self.smoothed { 0.35 } else { 0.012 };
-        self.smoothed += (wanted - self.smoothed) * coefficient;
-        for sample in buffer.iter_mut() {
-            *sample = (*sample * self.smoothed).clamp(-LIMIT, LIMIT);
-        }
-    }
-}
-
-/// Extra attenuation on top of RNNoise for the `strong` node.
-///
-/// RNNoise leaves a quiet residual under speech; the expander pushes frames
-/// whose level stays under the gate a further ~12 dB down, with slow release so
-/// word tails are not chopped. Inactive (`threshold == 0`) for `light`.
-struct Gate {
-    gain: f32,
-    /// Linear RMS below which a frame counts as noise.
-    threshold: f32,
-}
-
-impl Gate {
-    fn new(strong: bool) -> Self {
-        Self {
-            gain: 1.0,
-            // -40 dBFS, comfortably under a quiet voice at the gain stage.
-            threshold: if strong { 0.01 } else { 0.0 },
-        }
-    }
-
-    fn process(&mut self, buffer: &mut [f32]) {
-        if self.threshold <= 0.0 || buffer.is_empty() {
-            return;
-        }
-        let mut sum = 0.0f32;
-        for sample in buffer.iter() {
-            sum += *sample * *sample;
-        }
-        let rms = (sum / buffer.len() as f32).sqrt();
-        let target = if rms < self.threshold { 0.25 } else { 1.0 };
-        // Close fast, open moderately: closes on noise in 20 ms, opens on
-        // speech without a click.
-        let coefficient = if target < self.gain { 0.35 } else { 0.12 };
-        self.gain += (target - self.gain) * coefficient;
-        for sample in buffer.iter_mut() {
-            *sample *= self.gain;
-        }
-    }
-}
-
-/// One node per channel: RNNoise is mono, stereo is two independent states.
-struct Node {
-    channels: usize,
-    denoisers: Vec<Box<nnnoiseless::DenoiseState<'static>>>,
-    gain: Gain,
-    gate: Gate,
-    /// Interleaved, normalised range, at most one 10 ms block.
-    dry: Vec<f32>,
-    /// Mono scratch in the 16-bit range that `process_frame` expects, in and
-    /// out. Separate buffers: the output of one channel never feeds the next.
-    work_in: Vec<f32>,
-    work_out: Vec<f32>,
-}
-
-impl Node {
-    fn new(channels: usize, mode: u32) -> Self {
-        let mut denoisers = Vec::with_capacity(channels);
-        for _ in 0..channels {
-            denoisers.push(nnnoiseless::DenoiseState::new());
-        }
-        Self {
-            channels,
-            denoisers,
-            gain: Gain::new(),
-            gate: Gate::new(mode == NF_MODE_STRONG),
-            dry: vec![0.0; FRAME * channels],
-            work_in: vec![0.0; FRAME],
-            work_out: vec![0.0; FRAME],
-        }
-    }
 }
 
 /// DeepFilterNet3 running on one 10 ms hop of mono 48 kHz audio.
@@ -350,6 +265,11 @@ pub struct NfCtx {
     /// Loudness stage shared by every node, so switching mode does not change
     /// how loud the microphone sounds.
     loudness: Gain,
+    /// Post filters: gate, expander, high-pass and keystroke attenuator.
+    filters: Filters,
+    /// Selection set with `nf_set_filters` on a context the caller drives
+    /// directly; attached contexts read the shared atomics instead.
+    filters_params: FilterParams,
     /// Mode the context ends up running, after degradation.
     effective: u32,
     rtf: f32,
@@ -365,6 +285,8 @@ impl NfCtx {
             node: None,
             df: None,
             loudness: Gain::new(),
+            filters: Filters::new(),
+            filters_params: FilterParams::default(),
             effective: mode,
             rtf: 0.0,
             xrun: 0,
@@ -393,7 +315,7 @@ impl NfCtx {
         if self.node.is_some() || self.mode == NF_MODE_OFF {
             return;
         }
-        self.node = Some(Node::new(self.channels, self.mode));
+        self.node = Some(Node::new(self.channels));
     }
 
     /// Processes whole 10 ms blocks in place. A partial trailing block is
@@ -415,15 +337,40 @@ impl NfCtx {
                 self.effective = wanted;
             }
         }
+        // The post filters follow the same pattern as the mode: an attached
+        // context reads them from the atomics on every frame, so the settings
+        // reach a running call without touching the audio thread.
+        let params = if self.shared {
+            FilterParams::load()
+        } else {
+            self.filters_params
+        };
+        self.filters.configure(params, self.mode, channels);
+        // The loudness stage follows the same selection and is independent of
+        // the node: it can lift the microphone while the denoiser is off.
+        self.loudness
+            .configure(params.agc_enabled, params.agc_target_db, params.agc_max_db);
         if self.mode == NF_MODE_OFF {
+            // Denoising is off, but the user's gate, expander, high-pass,
+            // keystroke filter and gain still run: they are picked
+            // independently.
+            self.filters.process(buffer, channels);
+            self.loudness.process(buffer);
             return;
         }
         if self.mode == NF_MODE_HEAVY {
             self.process_heavy(buffer);
-            return;
+        } else {
+            self.process_light(buffer);
         }
+    }
+
+    /// RNNoise path: denoise, post filters, then the loudness stage, one 10 ms
+    /// block at a time.
+    fn process_light(&mut self, buffer: &mut [f32]) {
         let started = Clock::start();
         self.ensure_node();
+        let channels = self.channels;
         let frame_samples = FRAME * channels;
         let mut offset = 0usize;
         while offset < buffer.len() {
@@ -447,24 +394,16 @@ impl NfCtx {
                 }
             }
 
-            // Denoise each channel in its own state, then keep the result in
-            // `dry` at the normalised range. The channel, `work_in`,
-            // `work_out` and the denoiser are separate fields, so the borrows
-            // stay disjoint.
-            for channel in 0..node.channels {
-                let start = channel * FRAME;
-                let end = start + FRAME;
-                for (index, sample) in node.dry[start..end].iter().enumerate() {
-                    node.work_in[index] = *sample * 32768.0;
-                }
-                node.denoisers[channel].process_frame(&mut node.work_out, &node.work_in);
-                for (index, sample) in node.dry[start..end].iter_mut().enumerate() {
-                    *sample = clamp16(node.work_out[index]) / 32768.0;
-                }
-            }
+            node.denoise();
 
-            node.gate.process(&mut node.dry[..frame_samples]);
-            node.gain.process(&mut node.dry[..frame_samples]);
+            // `dry` is planar: each plane goes through the chain as mono, or the
+            // filters would read samples from alternating channels.
+            let node_channels = node.channels;
+            for channel in 0..node_channels {
+                let plane = &mut node.dry[channel * FRAME..(channel + 1) * FRAME];
+                self.filters.process(plane, 1);
+                self.loudness.process(plane);
+            }
 
             // Interleave back, only the samples that came in.
             for channel in 0..node.channels {
@@ -507,6 +446,9 @@ impl NfCtx {
                 // only the audio thread mutates it.
                 let enhanced = unsafe { (*pointer).process(&mut block) };
                 if enhanced {
+                    // DeepFilterNet works one mono hop at a time: the filters
+                    // run on the enhanced hop, before the loudness stage.
+                    self.filters.process(&mut block[..take], 1);
                     self.loudness.process(&mut block[..take]);
                     buffer[offset..offset + take].copy_from_slice(&block[..take]);
                 }
@@ -533,6 +475,7 @@ impl NfCtx {
                 None => false,
             };
             if enhanced {
+                self.filters.process(&mut block[..take], 1);
                 self.loudness.process(&mut block[..take]);
                 buffer[offset..offset + take].copy_from_slice(&block[..take]);
             }
@@ -573,14 +516,6 @@ pub unsafe extern "C" fn nf_free(ptr: *mut u8, len: u32) {
     }
 }
 
-/// Clamps a 16-bit range sample before it is written to the normalised buffer.
-fn clamp16(value: f32) -> f32 {
-    if value.is_finite() {
-        value.clamp(-32768.0, 32767.0)
-    } else {
-        0.0
-    }
-}
 
 /// Creates a context. Returns null for unsupported configurations, which the
 /// caller treats as "no filter": the call must keep working.
@@ -672,6 +607,90 @@ pub unsafe extern "C" fn nf_set_mode(ctx: *mut NfCtx, mode: u32) -> i32 {
     0
 }
 
+/// Selects the post filters on a context the caller drives directly, e.g. the
+/// tests or an embedding that owns the processing loop.
+///
+/// # Safety
+/// `ctx` must come from `nf_create`; `filters` must be null or readable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nf_set_filters(ctx: *mut NfCtx, filters: *const NfFilters) -> i32 {
+    if ctx.is_null() || filters.is_null() {
+        return -1;
+    }
+    let filters = unsafe { &*filters };
+    let context = unsafe { &mut *ctx };
+    context.filters_params = FilterParams::from_c(filters);
+    0
+}
+
+/// Selects the post filters from the caller's thread, next to
+/// `nf_set_mode_global`: an attached context picks them up on its next frame.
+///
+/// Nothing here touches the audio thread, so switching the gate or the
+/// expander during a call never interrupts the capture. The selection is
+/// logged once per change, from this thread: that line is what tells a report
+/// like "the gate is off but I still hear it" apart from a stage that is still
+/// running.
+///
+/// Returns 0 when accepted and -1 for a null pointer, in which case the
+/// previous selection keeps running.
+///
+/// # Safety
+/// `filters` must be null or readable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nf_set_filters_global(filters: *const NfFilters) -> i32 {
+    if filters.is_null() {
+        return -1;
+    }
+    let params = FilterParams::from_c(unsafe { &*filters });
+    params.store();
+    // The raw selection is what is stored; the log shows what the stages will
+    // run, with the preset the node adds, so it matches what is heard.
+    log_filters(&effective(params, MODE.load(Ordering::Acquire)));
+    0
+}
+
+/// Writes the selection the audio thread will run to stderr.
+///
+/// Runs on the caller's thread when the app pushes a settings change, never on
+/// the audio thread, so one line per change costs nothing that matters. The
+/// body is compiled out on the web, where there is no stderr.
+fn log_filters(params: &FilterParams) {
+    #[cfg(not(target_arch = "wasm32"))]
+    eprintln!(
+        "[NovyseAudio] filters gate={}({} dBFS range {} dB attack {} ms hold {} ms release {} ms) \
+         expander={}({} dBFS ratio {} range {} dB attack {} ms hold {} ms release {} ms) \
+         highpass={} keystroke={}(depth {} dB hold {} ms sensitivity {}) gain={}({} dBFS max {} dB)",
+        u8::from(params.gate_enabled),
+        params.gate_threshold_db,
+        params.gate_range_db,
+        params.gate_attack_ms,
+        params.gate_hold_ms,
+        params.gate_release_ms,
+        u8::from(params.expander_enabled),
+        params.expander_threshold_db,
+        params.expander_ratio,
+        params.expander_range_db,
+        params.expander_attack_ms,
+        params.expander_hold_ms,
+        params.expander_release_ms,
+        if params.high_pass_hz > 0.0 {
+            params.high_pass_hz
+        } else {
+            0.0
+        },
+        u8::from(params.keystroke_enabled),
+        params.keystroke_depth_db,
+        params.keystroke_hold_ms,
+        params.keystroke_sensitivity,
+        u8::from(params.agc_enabled),
+        params.agc_target_db,
+        params.agc_max_db,
+    );
+    #[cfg(target_arch = "wasm32")]
+    let _ = params;
+}
+
 /// Processes a buffer in WebRTC's audio processing module format, full scale
 /// S16 inside a float (+-32768), in place.
 ///
@@ -727,6 +746,8 @@ pub unsafe extern "C" fn nf_reset(ctx: *mut NfCtx) {
     }
     let context = unsafe { &mut *ctx };
     context.node = None;
+    context.filters.reset();
+    context.loudness = Gain::new();
     context.xrun = 0;
     context.rtf = 0.0;
 }
@@ -897,6 +918,18 @@ pub extern "C" fn nf_set_mode_global(mode: u32) -> i32 {
         _ => NF_MODE_LIGHT,
     };
     MODE.store(wanted, Ordering::Release);
+    #[cfg(not(target_arch = "wasm32"))]
+    eprintln!(
+        "[NovyseAudio] node {}",
+        match wanted {
+            NF_MODE_LIGHT => "light",
+            NF_MODE_STRONG => "strong (RNNoise + expander preset)",
+            NF_MODE_HEAVY => "heavy",
+            _ => "off",
+        }
+    );
+    // The node can add a stage on its own (`strong`): the log follows it.
+    log_filters(&effective(FilterParams::load(), wanted));
     if wanted == NF_MODE_HEAVY {
         prepare_heavy();
     } else {
@@ -1034,12 +1067,33 @@ mod tests {
     }
 
     #[test]
-    fn off_is_passthrough() {
+    fn off_is_passthrough_with_the_gain_off() {
         let ctx = context(NF_MODE_OFF, 1);
+        // The loudness stage is picked independently and its default is on.
+        unsafe { (*ctx).filters_params.agc_enabled = false };
         let mut buffer = vec![0.25f32; FRAME];
         let copy = buffer.clone();
         run(ctx, &mut buffer, 1);
         assert_eq!(buffer, copy);
+        unsafe { nf_destroy(ctx) };
+    }
+
+    #[test]
+    fn off_still_lifts_a_quiet_signal_with_the_gain_on() {
+        let ctx = context(NF_MODE_OFF, 1);
+        let amplitude = 0.002f32;
+        let mut peak = 0.0f32;
+        for _ in 0..60 {
+            let mut buffer: Vec<f32> = (0..FRAME)
+                .map(|index| {
+                    amplitude
+                        * (2.0 * std::f32::consts::PI * 440.0 * index as f32 / 48_000.0).sin()
+                })
+                .collect();
+            run(ctx, &mut buffer, 1);
+            peak = buffer.iter().fold(peak, |acc, value| acc.max(value.abs()));
+        }
+        assert!(peak > amplitude * 2.0, "{peak}");
         unsafe { nf_destroy(ctx) };
     }
 
@@ -1230,5 +1284,61 @@ mod tests {
         );
         unsafe { nf_destroy(ctx_light) };
         unsafe { nf_destroy(ctx_strong) };
+    }
+
+    fn loudest(buffer: &[f32]) -> f32 {
+        buffer
+            .iter()
+            .fold(0.0f32, |acc, sample| acc.max(sample.abs()))
+    }
+
+    #[test]
+    fn global_filters_reach_an_attached_context() {
+        let ctx = context(NF_MODE_OFF, 1);
+        assert_eq!(unsafe { nf_global_attach(ctx) }, 0);
+        let closed = NfFilters {
+            gate_enabled: 1,
+            gate_threshold_db: -20.0,
+            ..Default::default()
+        };
+        assert_eq!(unsafe { nf_set_filters_global(&closed) }, 0);
+        let mut noise = vec![0.001f32; FRAME];
+        for _ in 0..40 {
+            run(ctx, &mut noise, 1);
+        }
+        assert!(loudest(&noise) < 0.0005);
+        // The atomics are process-wide: leave them off for the other tests.
+        assert_eq!(unsafe { nf_set_filters_global(&NfFilters::default()) }, 0);
+        unsafe { nf_destroy(ctx) };
+    }
+
+    /// The report behind `nf_set_filters_global` being logged: with every stage
+    /// off, the microphone has to come through untouched even after a selection
+    /// that closed the gate.
+    #[test]
+    fn switching_every_stage_off_opens_the_chain_again() {
+        let ctx = context(NF_MODE_OFF, 1);
+        assert_eq!(unsafe { nf_global_attach(ctx) }, 0);
+        let closed = NfFilters {
+            gate_enabled: 1,
+            gate_threshold_db: -20.0,
+            gate_range_db: 80.0,
+            ..Default::default()
+        };
+        assert_eq!(unsafe { nf_set_filters_global(&closed) }, 0);
+        let mut noise = vec![0.001f32; FRAME];
+        for _ in 0..40 {
+            run(ctx, &mut noise, 1);
+        }
+        assert!(loudest(&noise) < 0.0005, "the gate had to close first");
+        assert_eq!(unsafe { nf_set_filters_global(&NfFilters::default()) }, 0);
+        let mut fresh = vec![0.001f32; FRAME];
+        run(ctx, &mut fresh, 1);
+        assert!(
+            (loudest(&fresh) - 0.001).abs() < 1e-6,
+            "a stage was still running: {}",
+            loudest(&fresh)
+        );
+        unsafe { nf_destroy(ctx) };
     }
 }
