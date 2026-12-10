@@ -22,8 +22,10 @@ RUSTFLAGS="${RUSTFLAGS} \
 -C link-arg=--export=nf_create \
 -C link-arg=--export=nf_process_inplace \
 -C link-arg=--export=nf_process_s16_inplace \
--C link-arg=--export=nf_set_mode \
--C link-arg=--export=nf_set_mode_global \
+  -C link-arg=--export=nf_set_mode \
+  -C link-arg=--export=nf_set_mode_global \
+  -C link-arg=--export=nf_set_filters \
+  -C link-arg=--export=nf_set_filters_global \
 -C link-arg=--export=nf_global_attach \
 -C link-arg=--export=nf_caps \
 -C link-arg=--export=nf_reset \

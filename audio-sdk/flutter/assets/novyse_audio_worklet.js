@@ -23,6 +23,11 @@ class NovyseAudioProcessor extends AudioWorkletProcessor {
     this.api = null;
     this.ctx = 0;
     this.bufferPtr = 0;
+    this.filtersPtr = 0;
+    this.filters = null;
+    // Whether any post filter is on: with the node off the processor can only
+    // pass samples through when this is false too.
+    this.filtersActive = false;
     this.channels = 0;
     this.index = 0;
     this.current = null;
@@ -30,6 +35,7 @@ class NovyseAudioProcessor extends AudioWorkletProcessor {
     this.port.onmessage = (event) => {
       const message = event.data || {};
       if (message.type === 'mode') this.setMode(message.mode | 0);
+      if (message.type === 'filters') this.setFilters(message.filters);
     };
     this.open();
   }
@@ -43,7 +49,9 @@ class NovyseAudioProcessor extends AudioWorkletProcessor {
       const api = new WebAssembly.Instance(this.module, {}).exports;
       const config = api.nf_alloc(24);
       const buffer = api.nf_alloc(BLOCK * 2 * 4);
-      if (!config || !buffer) return;
+      // `NfFilters`: 18 floats and 4 flags, 88 bytes.
+      const filters = api.nf_alloc(88);
+      if (!config || !buffer || !filters) return;
       const view = new DataView(api.memory.buffer);
       view.setUint32(config, 0, true); // node: off, the app selects it
       view.setUint32(config + 4, RATE, true);
@@ -57,7 +65,9 @@ class NovyseAudioProcessor extends AudioWorkletProcessor {
       this.api = api;
       this.ctx = ctx;
       this.bufferPtr = buffer;
+      this.filtersPtr = filters;
       this.applyMode();
+      this.applyFilters();
     } catch (error) {
       // No module: the processor stays in passthrough.
       this.api = null;
@@ -76,6 +86,57 @@ class NovyseAudioProcessor extends AudioWorkletProcessor {
     } catch (error) {}
   }
 
+  setFilters(filters) {
+    this.filters = filters || null;
+    this.applyFilters();
+  }
+
+  // Mirrors `NfFilters` in rust/src/config.rs, field for field: 18 floats, then
+  // 4 flags, in that order.
+  applyFilters() {
+    const filters = this.filters;
+    if (!this.api || !this.filtersPtr || !filters) return;
+    try {
+      const view = new DataView(this.api.memory.buffer);
+      const at = this.filtersPtr;
+      const floats = [
+        +filters.highPassHz || 0,
+        +filters.highPassQ || 0.707,
+        +filters.gateThresholdDb || 0,
+        +filters.gateRangeDb || 0,
+        +filters.gateAttackMs || 0,
+        +filters.gateHoldMs || 0,
+        +filters.gateReleaseMs || 0,
+        +filters.expanderThresholdDb || 0,
+        +filters.expanderRatio || 1,
+        +filters.expanderRangeDb || 0,
+        +filters.expanderAttackMs || 0,
+        +filters.expanderHoldMs || 0,
+        +filters.expanderReleaseMs || 0,
+        +filters.keystrokeDepthDb || 0,
+        +filters.keystrokeHoldMs || 0,
+        +filters.keystrokeSensitivity || 0,
+        +filters.gainTargetDb || 0,
+        +filters.gainMaxDb || 0,
+      ];
+      for (let i = 0; i < floats.length; i++) {
+        view.setFloat32(at + i * 4, floats[i], true);
+      }
+      const flags = at + floats.length * 4;
+      view.setUint32(flags + 0, filters.noiseGate ? 1 : 0, true);
+      view.setUint32(flags + 4, filters.expander ? 1 : 0, true);
+      view.setUint32(flags + 8, filters.keystrokeAttenuation ? 1 : 0, true);
+      view.setUint32(flags + 12, filters.gain === false ? 0 : 1, true);
+      this.api.nf_set_filters_global(at);
+      this.filtersActive = !!(+filters.highPassHz > 0 || filters.noiseGate ||
+        filters.expander || filters.keystrokeAttenuation ||
+        filters.gain !== false);
+    } catch (error) {
+      // Keep the dry signal: a filter failure never silences the call.
+      this.filtersActive = false;
+    }
+  }
+
   reset(channels) {
     this.channels = channels;
     this.index = 0;
@@ -90,9 +151,10 @@ class NovyseAudioProcessor extends AudioWorkletProcessor {
     const frames = output[0].length;
     const silent = !input || input.length === 0;
 
-    // Passthrough: nothing connected, node off, or no module. The block
-    // buffers are dropped so switching the node on starts from a clean delay.
-    if (silent || !this.api || this.mode === 0) {
+    // Passthrough: nothing connected, no module, or neither the node nor a
+    // filter is on. The block buffers are dropped so switching either on
+    // starts from a clean delay.
+    if (silent || !this.api || (this.mode === 0 && !this.filtersActive)) {
       this.index = 0;
       this.channels = 0;
       this.current = null;

@@ -47,6 +47,18 @@ class _WebPlatform implements NovyseAudioPlatform {
     return _supported;
   }
 
+  /// The worklet keeps the same selection for every chain it builds, so a
+  /// filter switched on before the call starts applies to the capture too.
+  @override
+  Future<bool> setFilters(AudioFilters filters) async {
+    _filters = filters;
+    install();
+    for (final chain in List<_CaptureChain>.of(_chains)) {
+      chain.setFilters(filters);
+    }
+    return _supported;
+  }
+
   /// No pack in the browser: everything ships in the wasm module.
   @override
   Future<bool> useDataDirectory(String path) async => false;
@@ -59,6 +71,7 @@ bool get _supported =>
     _globalThis.getProperty<JSAny?>('WebAssembly'.toJS) != null;
 
 int _mode = 0;
+AudioFilters _filters = AudioFilters.none;
 bool _patched = false;
 JSObject? _mediaDevices;
 JSFunction? _originalGetUserMedia;
@@ -122,6 +135,7 @@ Future<web.MediaStream> _throughNode(web.MediaStream source) async {
   worklet.port.postMessage(
     <String, JSAny?>{'type': 'mode'.toJS, 'mode': _mode.toJS}.jsify(),
   );
+  worklet.port.postMessage(_filtersMessage(_filters));
   // Capture starts on a gesture, so the context starts running; resuming is
   // still needed when it was created while the page was in the background.
   unawaited(context.resume().toDart.then<void>((_) {}, onError: (Object _) {}));
@@ -167,6 +181,14 @@ class _CaptureChain {
       );
     } catch (_) {
       // The node is gone: the app already fell back to "filter off".
+    }
+  }
+
+  void setFilters(AudioFilters filters) {
+    try {
+      worklet.port.postMessage(_filtersMessage(filters));
+    } catch (_) {
+      // The node is gone: the filters stay off with it.
     }
   }
 
@@ -224,6 +246,35 @@ class _CaptureChain {
     );
   }
 }
+
+/// One `filters` message: the worklet writes it into the crate's struct.
+JSAny? _filtersMessage(AudioFilters filters) => <String, Object?>{
+  'type': 'filters',
+  'filters': <String, Object?>{
+    'highPassHz': filters.highPassHz,
+    'highPassQ': filters.highPassQ,
+    'gateThresholdDb': filters.gateThresholdDb,
+    'gateRangeDb': filters.gateRangeDb,
+    'gateAttackMs': filters.gateAttackMs,
+    'gateHoldMs': filters.gateHoldMs,
+    'gateReleaseMs': filters.gateReleaseMs,
+    'expanderThresholdDb': filters.expanderThresholdDb,
+    'expanderRatio': filters.expanderRatio,
+    'expanderRangeDb': filters.expanderRangeDb,
+    'expanderAttackMs': filters.expanderAttackMs,
+    'expanderHoldMs': filters.expanderHoldMs,
+    'expanderReleaseMs': filters.expanderReleaseMs,
+    'keystrokeDepthDb': filters.keystrokeDepthDb,
+    'keystrokeHoldMs': filters.keystrokeHoldMs,
+    'keystrokeSensitivity': filters.keystrokeSensitivity,
+    'gainTargetDb': filters.gainTargetDb,
+    'gainMaxDb': filters.gainMaxDb,
+    'noiseGate': filters.noiseGate,
+    'expander': filters.expander,
+    'keystrokeAttenuation': filters.keystrokeAttenuation,
+    'gain': filters.gain,
+  },
+}.jsify();
 
 /// Compiles the module once, on the main thread: a worklet global scope has no
 /// `fetch`, so the module is handed over in `processorOptions`.

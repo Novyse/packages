@@ -17,6 +17,31 @@ typedef struct nf_config {
   const char *model_dir;
 } nf_config;
 
+typedef struct nf_filters {
+  float high_pass_hz;
+  float high_pass_q;
+  float gate_threshold_db;
+  float gate_range_db;
+  float gate_attack_ms;
+  float gate_hold_ms;
+  float gate_release_ms;
+  float expander_threshold_db;
+  float expander_ratio;
+  float expander_range_db;
+  float expander_attack_ms;
+  float expander_hold_ms;
+  float expander_release_ms;
+  float keystroke_depth_db;
+  float keystroke_hold_ms;
+  float keystroke_sensitivity;
+  float agc_target_db;
+  float agc_max_db;
+  uint32_t gate_enabled;
+  uint32_t expander_enabled;
+  uint32_t keystroke_enabled;
+  uint32_t agc_enabled;
+} nf_filters;
+
 nf_ctx *nf_create(const nf_config *config);
 
 int32_t nf_process_s16_inplace(nf_ctx *ctx, float *buffer, uint32_t n_frames,
@@ -25,6 +50,10 @@ int32_t nf_process_s16_inplace(nf_ctx *ctx, float *buffer, uint32_t n_frames,
 int32_t nf_global_attach(nf_ctx *ctx);
 
 int32_t nf_set_mode_global(uint32_t mode);
+
+int32_t nf_set_filters(nf_ctx *ctx, const nf_filters *filters);
+
+int32_t nf_set_filters_global(const nf_filters *filters);
 
 void nf_destroy(nf_ctx *ctx);
 
