@@ -23,18 +23,27 @@ class NovyseAuthOptions {
     required this.platform,
     this.branch = Branch.production,
     this.baseUrl,
+    this.appVersion,
+    this.onUpdateRequired,
   });
 
   final Platform platform;
   final Branch branch;
   final Uri? baseUrl;
+  final String? appVersion;
+  final void Function(String? minVersion)? onUpdateRequired;
 }
 
 class NovyseAuth {
   NovyseAuth(NovyseAuthOptions options) {
+    final appVersion = options.appVersion;
     final api = AuthApi(
       options.baseUrl ?? Uri.https(authDomain(options.branch)),
       createDefaultClient(options.platform),
+      headers: appVersion == null || appVersion.isEmpty
+          ? const {}
+          : {'x-app-version': appVersion},
+      onUpdateRequired: options.onUpdateRequired,
     );
     final tokens = TokenManager(api, options.platform);
     token = TokenApi(tokens);
@@ -63,7 +72,8 @@ class NovyseAuth {
 class TokenApi {
   const TokenApi(this.manager);
   final TokenManager manager;
-  Future<String?> get({bool forceRefresh = false}) => manager.get(forceRefresh: forceRefresh);
+  Future<String?> get({bool forceRefresh = false}) =>
+      manager.get(forceRefresh: forceRefresh);
   void onUpdate(void Function(String?) callback) => manager.onUpdate(callback);
   void onInvalidSession(void Function(String reason) callback) =>
       manager.onInvalidSession = callback;
