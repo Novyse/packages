@@ -25,17 +25,26 @@ class ApiException implements Exception {
 
 class AuthApi {
   AuthApi(this.baseUrl, this.client,
-      {Map<String, String> headers = const {}, this.onUpdateRequired})
+      {Map<String, String> headers = const {},
+      this.onUpdateRequired,
+      this.correlationId})
       : _headers = headers;
   final Uri baseUrl;
   final http.Client client;
   final Map<String, String> _headers;
   final void Function(String? minVersion)? onUpdateRequired;
+  final String? Function()? correlationId;
   Future<JsonMap> send(String method, String path,
       {Object? body, Map<String, String> headers = const {}}) async {
     final request = http.Request(method, baseUrl.resolve(path));
-    request.headers
-        .addAll({'content-type': 'application/json', ..._headers, ...headers});
+    final merged = <String, String>{..._headers, ...headers};
+    final id = correlationId?.call();
+    if (id != null &&
+        id.isNotEmpty &&
+        !merged.keys.any((key) => key.toLowerCase() == 'x-correlation-id')) {
+      merged['x-correlation-id'] = id;
+    }
+    request.headers.addAll({'content-type': 'application/json', ...merged});
     if (body != null) request.body = jsonEncode(body);
     final response = await client.send(request);
     final text = await response.stream.bytesToString();

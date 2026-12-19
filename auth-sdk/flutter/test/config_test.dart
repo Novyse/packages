@@ -22,6 +22,47 @@ void main() {
     expect(captured.headers['x-app-version'], '1.4.1-20261214.0');
   });
 
+  test('sends the correlation id from the provider', () async {
+    late http.Request captured;
+    final client = MockClient((request) async {
+      captured = request;
+      return http.Response('{}', 200);
+    });
+
+    final api = AuthApi(
+      Uri.parse('https://auth.test'),
+      client,
+      correlationId: () => 'corr-1',
+    );
+
+    await api.send('POST', '/signin/opaque/challenge', body: {});
+
+    expect(captured.headers['x-correlation-id'], 'corr-1');
+  });
+
+  test('an explicit correlation header wins over the provider', () async {
+    late http.Request captured;
+    final client = MockClient((request) async {
+      captured = request;
+      return http.Response('{}', 200);
+    });
+
+    final api = AuthApi(
+      Uri.parse('https://auth.test'),
+      client,
+      correlationId: () => 'corr-provider',
+    );
+
+    await api.send(
+      'POST',
+      '/signin/opaque/challenge',
+      body: {},
+      headers: {'X-Correlation-ID': 'corr-caller'},
+    );
+
+    expect(captured.headers['x-correlation-id'], 'corr-caller');
+  });
+
   test('reports 426 and the minimum version', () async {
     final client = MockClient((request) async {
       return http.Response(

@@ -25,6 +25,7 @@ class NovyseAuthOptions {
     this.baseUrl,
     this.appVersion,
     this.onUpdateRequired,
+    this.correlationId,
   });
 
   final Platform platform;
@@ -32,6 +33,9 @@ class NovyseAuthOptions {
   final Uri? baseUrl;
   final String? appVersion;
   final void Function(String? minVersion)? onUpdateRequired;
+
+  /// Returns the correlation identifier to send with each request, if any.
+  final String? Function()? correlationId;
 }
 
 class NovyseAuth {
@@ -44,6 +48,7 @@ class NovyseAuth {
           ? const {}
           : {'x-app-version': appVersion},
       onUpdateRequired: options.onUpdateRequired,
+      correlationId: options.correlationId,
     );
     final tokens = TokenManager(api, options.platform);
     token = TokenApi(tokens);
